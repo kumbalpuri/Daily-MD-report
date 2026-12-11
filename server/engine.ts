@@ -3,12 +3,17 @@ import path from 'path';
 import * as XLSXNamespace from 'xlsx';
 const XLSX: typeof XLSXNamespace = (XLSXNamespace as any).default || XLSXNamespace;
 import {
-  INPUT_DIR,
-  MANPOWER_DIR,
-  OUTPUT_CRM_XLSX,
+  DEFAULT_PERIOD_YM,
+  getPeriodPaths,
+  formatPeriodLabel,
   getDeviationsFromDb,
   getCalloutsFromDb,
   getManpowerActionsMap,
+  saveCrmRolloverToDb,
+  saveDashboardSnapshotToDb,
+  getPeriodDbSummary,
+  listAllPeriods,
+  registerPeriodInRegistry,
 } from './db.ts';
 
 export const EXACT_FILES: Record<string, string[]> = {
@@ -288,16 +293,19 @@ function findCrmHeaderAndCols(aoa: any[][]) {
   return { hdrIdx: null, partCol: null, descCol: null, rowTypeCol: null, wkCols: {} as Record<number, number> };
 }
 
-export function generateCrmRolloverWorkbook(refDateIso?: string) {
-  const fCrm = resolveExactFile(INPUT_DIR, EXACT_FILES.crm, false);
-  const fCal = resolveExactFile(INPUT_DIR, EXACT_FILES.calendar, false);
-  const fMb51 = resolveExactFile(INPUT_DIR, EXACT_FILES.mb51, false);
+export function computeAndStoreCrmRollover(periodYm = DEFAULT_PERIOD_YM, refDateIso?: string) {
+  const { periodYm: safeYm, periodDir } = getPeriodPaths(periodYm);
+  const fCrm = resolveExactFile(periodDir, EXACT_FILES.crm, false);
+  const fCal = resolveExactFile(periodDir, EXACT_FILES.calendar, false);
+  const fMb51 = resolveExactFile(periodDir, EXACT_FILES.mb51, false);
   if (!fCrm || !fCal || !fMb51) return null;
 
   const calRecords = loadCalendarRecords(fCal).records;
   if (!calRecords.length) return null;
 
-  const todayIso = refDateIso || '2026-12-05';
+  const mb51RowsAll = loadMb51Records(fMb51);
+  const validDates = Array.from(new Set(mb51RowsAll.map((m) => m.date).filter(Boolean))).sort();
+  const todayIso = refDateIso || (validDates.length ? validDates[validDates.length - 1] : calRecords[0].date);
   const dateToWeek: Record<string, number> = {};
   calRecords.forEach((c) => {
     dateToWeek[c.date] = c.week_no;
@@ -308,7 +316,7 @@ export function generateCrmRolloverWorkbook(refDateIso?: string) {
     currentWeek = prior.length ? prior[prior.length - 1].week_no : calRecords[0].week_no;
   }
 
-  const mb51Rows = loadMb51Records(fMb51);
+  const mb51Rows = mb51RowsAll;
   const actualWkMap: Record<string, number> = {};
   const actualDayMap: Record<string, number> = {};
 
@@ -451,24 +459,26 @@ export function generateCrmRolloverWorkbook(refDateIso?: string) {
     summaryRows.push(rowSummary);
   }
 
-  // Save CRM_Weekly_Rollover_Plan.xlsx inside Input folder
-  const wbOut = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wbOut, XLSX.utils.json_to_sheet(summaryRows), 'Weekly_Rollover_Plan');
-  XLSX.utils.book_append_sheet(wbOut, XLSX.utils.json_to_sheet(dailyPlanRows), 'Daily_Distributed_Plan');
-  XLSX.writeFile(wbOut, OUTPUT_CRM_XLSX);
+  // Store CRM Weekly Rollover output directly in the month's SQLite database (no XLSX file generated)
+  const rolloverMeta = {
+    period_ym: safeYm,
+    today_date: todayIso,
+    active_week: currentWeek,
+    weeks: allWeeks.map((w) => ({
+      week_no: w,
+      range: wkDateRanges[w] || '',
+      working_days: wkWorkingDays[w] || 0,
+    })),
+    lines: Array.from(new Set(summaryRows.map((r) => r['Line']))).sort(),
+  };
+
+  const saved = saveCrmRolloverToDb(safeYm, todayIso, currentWeek, rolloverMeta, summaryRows, dailyPlanRows);
 
   return {
-    meta: {
-      today_date: todayIso,
-      active_week: currentWeek,
-      weeks: allWeeks.map((w) => ({
-        week_no: w,
-        range: wkDateRanges[w] || '',
-        working_days: wkWorkingDays[w] || 0,
-      })),
-      lines: Array.from(new Set(summaryRows.map((r) => r['Line']))).sort(),
-    },
+    meta: rolloverMeta,
     rows: summaryRows,
+    stored_in_db: true,
+    updated_at: saved.updated_at,
   };
 }
 
@@ -552,8 +562,8 @@ function loadMb51Records(fMb51: string) {
   return result;
 }
 
-function loadMb52PlantStock(): Record<string, number> {
-  const fMb52 = resolveExactFile(INPUT_DIR, EXACT_FILES.mb52, false);
+function loadMb52PlantStock(periodDir: string): Record<string, number> {
+  const fMb52 = resolveExactFile(periodDir, EXACT_FILES.mb52, false);
   if (!fMb52) return {};
   try {
     const wb = XLSX.readFile(fMb52);
@@ -647,8 +657,8 @@ function readAllProductionPlanSheets(filepath: string) {
   return consolidated;
 }
 
-function buildCriticalRmpmPayload(mb51Rows: Array<{ part: string; date: string; qty: number }>, defaultCutoffIso: string) {
-  const fRmpm = resolveExactFile(INPUT_DIR, EXACT_FILES.rmpm, false);
+function buildCriticalRmpmPayload(periodDir: string, mb51Rows: Array<{ part: string; date: string; qty: number }>, defaultCutoffIso: string) {
+  const fRmpm = resolveExactFile(periodDir, EXACT_FILES.rmpm, false);
   if (!fRmpm) {
     return {
       available: false,
@@ -663,7 +673,7 @@ function buildCriticalRmpmPayload(mb51Rows: Array<{ part: string; date: string; 
     };
   }
 
-  const mb52StockMap = loadMb52PlantStock();
+  const mb52StockMap = loadMb52PlantStock(periodDir);
   const actualDayMap: Record<string, number> = {};
   mb51Rows.forEach((m) => {
     if (!m.date) return;
@@ -960,13 +970,14 @@ function buildCriticalRmpmPayload(mb51Rows: Array<{ part: string; date: string; 
 }
 
 function buildCrmRolloverPayload(
+  periodDir: string,
   calRecords: Array<{ date: string; is_working: number; week_no: number }>,
   mb51Rows: Array<{ part: string; date: string; qty: number }>,
   masterMap: Record<string, { Description: string; Line: string; Minifactory: string }>,
   priceMap: Record<string, number>,
   defaultCutoffIso: string
 ) {
-  const fCrm = resolveExactFile(INPUT_DIR, EXACT_FILES.crm, false);
+  const fCrm = resolveExactFile(periodDir, EXACT_FILES.crm, false);
   if (!fCrm || !calRecords.length) {
     return {
       available: false,
@@ -1211,8 +1222,8 @@ function mpParseCode(rawVal: any): { status: string; shift: string; raw: string 
   return null;
 }
 
-function loadManpowerRequirementDaily(): Record<string, Record<string, number>> {
-  const mpDirs = [MANPOWER_DIR, INPUT_DIR];
+function loadManpowerRequirementDaily(periodDir: string, manpowerDir: string): Record<string, Record<string, number>> {
+  const mpDirs = [manpowerDir, periodDir];
   let fReq: string | null = null;
   for (const d of mpDirs) {
     fReq = resolveExactFile(d, EXACT_FILES.manpower_req, false);
@@ -1289,13 +1300,14 @@ function loadManpowerRequirementDaily(): Record<string, Record<string, number>> 
   return result;
 }
 
-function buildManpowerPayload(defaultCutoffIso = '') {
-  const curYear = '2026';
-  const curMonthYm = '2026-12';
-  if (!fs.existsSync(MANPOWER_DIR)) {
+function buildManpowerPayload(periodYm: string, defaultCutoffIso = '') {
+  const { periodDir, manpowerDir } = getPeriodPaths(periodYm);
+  const curYear = periodYm.slice(0, 4) || '2026';
+  const curMonthYm = periodYm || DEFAULT_PERIOD_YM;
+  if (!fs.existsSync(manpowerDir)) {
     return {
       available: false,
-      folder_path: MANPOWER_DIR,
+      folder_path: manpowerDir,
       cutoff_date: defaultCutoffIso,
       default_year: curYear,
       default_month: curMonthYm,
@@ -1307,6 +1319,8 @@ function buildManpowerPayload(defaultCutoffIso = '') {
       dates: [],
       records: [],
       employees: [],
+      requirements_by_month: {},
+      working_days_by_month: { [curMonthYm]: 27 },
     };
   }
 
@@ -1324,11 +1338,11 @@ function buildManpowerPayload(defaultCutoffIso = '') {
       }
     }
   }
-  walkMp(MANPOWER_DIR);
+  walkMp(manpowerDir);
 
   const dailyEvents: any[] = [];
   const empProfiles: Record<string, any> = {};
-  const mpActionsMap = getManpowerActionsMap();
+  const mpActionsMap = getManpowerActionsMap(periodYm);
 
   for (const { folderLbl, fn, fpath } of excelFiles) {
     const unitName = mpStrictFolderUnit(folderLbl, fn);
@@ -1496,7 +1510,7 @@ function buildManpowerPayload(defaultCutoffIso = '') {
       };
     });
 
-  const reqByMonth = loadManpowerRequirementDaily();
+  const reqByMonth = loadManpowerRequirementDaily(periodDir, manpowerDir);
   const units = Array.from(new Set(dailyEvents.map((r) => r.unit))).sort();
   const shifts = ['Shift A (1st)', 'Shift B (2nd)', 'Shift C (3rd)', 'General'].filter((s) =>
     dailyEvents.some((r) => r.shift === s)
@@ -1504,7 +1518,7 @@ function buildManpowerPayload(defaultCutoffIso = '') {
   const categories = Array.from(new Set(dailyEvents.map((r) => r.category))).sort();
 
   const calWorkDaysByYm: Record<string, number> = {};
-  const fCalMp = resolveExactFile(INPUT_DIR, EXACT_FILES.calendar, false);
+  const fCalMp = resolveExactFile(periodDir, EXACT_FILES.calendar, false);
   if (fCalMp) {
     try {
       const { records: calRecs } = loadCalendarRecords(fCalMp);
@@ -1520,7 +1534,7 @@ function buildManpowerPayload(defaultCutoffIso = '') {
 
   return {
     available: dailyEvents.length > 0,
-    folder_path: MANPOWER_DIR,
+    folder_path: manpowerDir,
     cutoff_date: sortedDates.length ? sortedDates[sortedDates.length - 1].date : defaultCutoffIso,
     default_year: yearsAvail[yearsAvail.length - 1] || curYear,
     default_month: monthsAvail[monthsAvail.length - 1] || curMonthYm,
@@ -1533,26 +1547,69 @@ function buildManpowerPayload(defaultCutoffIso = '') {
     records: dailyEvents,
     employees: employeeList,
     requirements_by_month: reqByMonth,
-    working_days_by_month: Object.keys(calWorkDaysByYm).length ? calWorkDaysByYm : { '2026-12': 27 },
+    working_days_by_month: Object.keys(calWorkDaysByYm).length ? calWorkDaysByYm : { [curMonthYm]: 27 },
   };
 }
 
 // ============================================================================
-// DAILY EXECUTIVE UPDATE ENGINE + UNIFIED BUILD_STRICT_DATA()
+// DAILY EXECUTIVE UPDATE ENGINE + UNIFIED BUILD_STRICT_DATA(periodYm)
 // ============================================================================
-export function buildStrictData() {
-  // Always ensure CRM_Weekly_Rollover_Plan.xlsx is up to date from Input folder
-  generateCrmRolloverWorkbook('2026-12-05');
+export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
+  const { periodYm: safeYm, periodDir } = getPeriodPaths(periodYm);
+  registerPeriodInRegistry(safeYm);
 
-  const fPlan = resolveExactFile(INPUT_DIR, EXACT_FILES.prod_plan, true)!;
-  const fDemand = resolveExactFile(INPUT_DIR, EXACT_FILES.demand, true)!;
-  const fMb51 = resolveExactFile(INPUT_DIR, EXACT_FILES.mb51, true)!;
-  const fPrice = resolveExactFile(INPUT_DIR, EXACT_FILES.price, true)!;
-  const fCal = resolveExactFile(INPUT_DIR, EXACT_FILES.calendar, false);
-  const fMaster = resolveExactFile(INPUT_DIR, EXACT_FILES.master, false);
+  // Compute & store CRM Rollover output in this month's SQLite DB (no XLSX generated)
+  computeAndStoreCrmRollover(safeYm);
+
+  const fPlan = resolveExactFile(periodDir, EXACT_FILES.prod_plan, false);
+  const fDemand = resolveExactFile(periodDir, EXACT_FILES.demand, false);
+  const fMb51 = resolveExactFile(periodDir, EXACT_FILES.mb51, false);
+  const fPrice = resolveExactFile(periodDir, EXACT_FILES.price, false);
+  const fCal = resolveExactFile(periodDir, EXACT_FILES.calendar, false);
+  const fMaster = resolveExactFile(periodDir, EXACT_FILES.master, false);
+
+  const missingCoreFiles: string[] = [];
+  if (!fPlan) missingCoreFiles.push('Production Plan.xlsx');
+  if (!fDemand) missingCoreFiles.push('Demand.xlsx');
+  if (!fMb51) missingCoreFiles.push('Mb51.xlsx');
+  if (!fPrice) missingCoreFiles.push('Price.xlsx');
+
+  if (missingCoreFiles.length > 0) {
+    const { records: calRecords, totalWorkingDays } = loadCalendarRecords(fCal);
+    const fallbackDate = calRecords.length ? calRecords[0].date : `${safeYm}-01`;
+    const deviations = getDeviationsFromDb(safeYm).filter((d) => isValidMf(d['Mini Factory']));
+    const callouts = getCalloutsFromDb(safeYm);
+    const manpowerPayload = buildManpowerPayload(safeYm, fallbackDate);
+    const rmpmPayload = buildCriticalRmpmPayload(periodDir, [], fallbackDate);
+    return {
+      meta: {
+        period_ym: safeYm,
+        period_label: formatPeriodLabel(safeYm),
+        input_dir: periodDir,
+        default_ref_date: fallbackDate,
+        total_working_days: totalWorkingDays,
+        minifactories: [],
+        calendar: calRecords,
+        has_crm_rollover: false,
+        missing_files: missingCoreFiles,
+        db_summary: getPeriodDbSummary(safeYm),
+        periods: listAllPeriods(),
+      },
+      products: [],
+      daily_events: [],
+      deviations,
+      callouts,
+      manpower_actions: getManpowerActionsMap(safeYm),
+      rmpm: rmpmPayload,
+      crm: { available: false, cutoff_date: fallbackDate, cutoff_week: 1, weeks: [], lines: [], rows: [] },
+      daily_exec: { cutoff_date: fallbackDate, lines: [], part_daily: [], weekly: [], week_parts: [], crm_daily_act: [], calendar_weeks: [] },
+      manpower: manpowerPayload,
+      missing_price_exceptions: [],
+    };
+  }
 
   // A. Price.xlsx & Master.xlsx
-  const wbPrice = XLSX.readFile(fPrice);
+  const wbPrice = XLSX.readFile(fPrice!);
   const { headers: pHeaders, rows: pRows } = aoaToObjects(sheetToAoa(wbPrice.Sheets[wbPrice.SheetNames[0]]), 0);
   const cPPart = findCol(pHeaders, ['Part #', 'Part Number', 'Material Number', 'Material', 'Product Number'], true, 'Price.xlsx')!;
   const cPVal = findCol(pHeaders, ['Sales price / Unit', 'Sales price', 'Unit Price', 'Price', 'Rate'], true, 'Price.xlsx')!;
@@ -1599,7 +1656,7 @@ export function buildStrictData() {
   const { records: calRecords, totalWorkingDays } = loadCalendarRecords(fCal);
 
   // C. MB51.xlsx
-  const mb51Rows = loadMb51Records(fMb51);
+  const mb51Rows = loadMb51Records(fMb51!);
   const mb51DescMap: Record<string, string> = {};
   mb51Rows.forEach((m) => {
     if (m.desc && !(m.part in mb51DescMap)) {
@@ -1608,7 +1665,7 @@ export function buildStrictData() {
   });
 
   // D. Demand.xlsx
-  const { headers: dHeaders, rows: dRows } = readExcelSmartHeader(fDemand, ['Part', 'Product', 'Plan', 'Target']);
+  const { headers: dHeaders, rows: dRows } = readExcelSmartHeader(fDemand!, ['Part', 'Product', 'Plan', 'Target']);
   const cDPart = findCol(dHeaders, ['Part #', 'Part Number', 'Material', 'Product Number'], true, 'Demand.xlsx')!;
   const cDProd = findCol(dHeaders, ['Products', 'Product', 'Description', 'Product Name']);
   const cDMf = findCol(dHeaders, ['Mini Factory', 'Minifactory', 'MF']);
@@ -1639,7 +1696,7 @@ export function buildStrictData() {
   }
 
   // E. Production Plan.xlsx
-  const planRows = readAllProductionPlanSheets(fPlan);
+  const planRows = readAllProductionPlanSheets(fPlan!);
   const planPartMap: Record<string, { Mini_Factory: string; Product_Name: string; Line: string; Total_Plan_Sheet_Qty: number }> = {};
   const explicitDayPartMap: Record<string, number> = {};
 
@@ -1664,10 +1721,10 @@ export function buildStrictData() {
   }
 
   const validMb51Dates = Array.from(new Set(mb51Rows.map((m) => m.date).filter(Boolean))).sort();
-  const defaultRefDate = validMb51Dates.length ? validMb51Dates[validMb51Dates.length - 1] : '2026-12-05';
+  const defaultRefDate = validMb51Dates.length ? validMb51Dates[validMb51Dates.length - 1] : (calRecords[0]?.date || `${safeYm}-01`);
 
-  // E2. CRM Weekly Rollover Payload
-  const crmFull = buildCrmRolloverPayload(calRecords, mb51Rows, masterMap, priceMap, defaultRefDate);
+  // E2. CRM Weekly Rollover Payload (persisted in SQLite DB)
+  const crmFull = buildCrmRolloverPayload(periodDir, calRecords, mb51Rows, masterMap, priceMap, defaultRefDate);
   const crmDailyPlanMap = crmFull.daily_plan_map;
   const crmPartMetaMap = crmFull.part_meta_map;
 
@@ -1925,10 +1982,11 @@ export function buildStrictData() {
   }));
 
   const minifactories = Array.from(new Set(productCatalog.map((p) => p.mf).filter(isValidMf))).sort();
-  const deviations = getDeviationsFromDb().filter((d) => isValidMf(d['Mini Factory']));
-  const callouts = getCalloutsFromDb();
-  const rmpmPayload = buildCriticalRmpmPayload(mb51Rows, defaultRefDate);
-  const manpowerPayload = buildManpowerPayload(defaultRefDate);
+  const deviations = getDeviationsFromDb(safeYm).filter((d) => isValidMf(d['Mini Factory']));
+  const callouts = getCalloutsFromDb(safeYm);
+  const manpowerActions = getManpowerActionsMap(safeYm);
+  const rmpmPayload = buildCriticalRmpmPayload(periodDir, mb51Rows, defaultRefDate);
+  const manpowerPayload = buildManpowerPayload(safeYm, defaultRefDate);
 
   const allLines = Array.from(
     new Set([
@@ -1937,19 +1995,25 @@ export function buildStrictData() {
     ].filter(Boolean))
   ).sort();
 
-  return {
+  const finalPayload = {
     meta: {
-      input_dir: INPUT_DIR,
+      period_ym: safeYm,
+      period_label: formatPeriodLabel(safeYm),
+      input_dir: periodDir,
       default_ref_date: defaultRefDate,
       total_working_days: totalWorkingDays,
       minifactories,
       calendar: calRecords,
       has_crm_rollover: Boolean(crmFull.available),
+      missing_files: [] as string[],
+      db_summary: getPeriodDbSummary(safeYm),
+      periods: listAllPeriods(),
     },
     products: productCatalog,
     daily_events: dailyPartEvents,
     deviations,
     callouts,
+    manpower_actions: manpowerActions,
     rmpm: rmpmPayload,
     crm: {
       available: crmFull.available,
@@ -1971,4 +2035,17 @@ export function buildStrictData() {
     manpower: manpowerPayload,
     missing_price_exceptions: missingPriceExceptions,
   };
+
+  // Persist snapshot metadata into this month's SQLite database
+  saveDashboardSnapshotToDb(safeYm, defaultRefDate, productCatalog.length, deviations.length, {
+    period_ym: safeYm,
+    default_ref_date: defaultRefDate,
+    products_count: productCatalog.length,
+    deviations_count: deviations.length,
+    crm_rows: crmFull.rows.length,
+  });
+  finalPayload.meta.db_summary = getPeriodDbSummary(safeYm);
+  finalPayload.meta.periods = listAllPeriods();
+
+  return finalPayload;
 }

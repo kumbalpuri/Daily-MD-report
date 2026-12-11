@@ -16,6 +16,8 @@ export async function bootDashboardEngine() {
   const CAL_MAP: Record<string, any> = {};
 
   const STATE: any = {
+    periodYm: "2026-12",
+    periods: [] as any[],
     activeTab: "daily-exec",
     rmpmSubtab: "crit",
     selectedDate: "",
@@ -1389,7 +1391,7 @@ export async function bootDashboardEngine() {
       await fetch("/api/save_callout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(newItem),
+        body: JSON.stringify({ ...newItem, period: STATE.periodYm }),
       });
     } catch { /* ignore */ }
   }
@@ -1402,7 +1404,7 @@ export async function bootDashboardEngine() {
       await fetch("/api/delete_callout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id, period: STATE.periodYm }),
       });
     } catch { /* ignore */ }
   }
@@ -2649,6 +2651,7 @@ export async function bootDashboardEngine() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          period: STATE.periodYm,
           emp_key: empKey,
           hr_status: cur.hr_status,
           supervisor_action: cur.supervisor_action,
@@ -4582,7 +4585,7 @@ export async function bootDashboardEngine() {
       const res = await fetch("/api/save_4m", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, period: STATE.periodYm }),
       });
       if (res.ok) {
         const j = await res.json();
@@ -4605,7 +4608,7 @@ export async function bootDashboardEngine() {
       const res = await fetch("/api/delete_4m", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ Entry_ID: entryId }),
+        body: JSON.stringify({ Entry_ID: entryId, period: STATE.periodYm }),
       });
       if (res.ok) {
         const j = await res.json();
@@ -5641,20 +5644,218 @@ export async function bootDashboardEngine() {
     a.click();
   }
 
-  async function runCrmRolloverAndDownload() {
+  async function runCrmRolloverToDb() {
     const btn = document.getElementById("btn-run-crm-rollover");
-    if (btn) btn.textContent = "⏳ Generating Workbook...";
+    if (btn) btn.textContent = "⏳ Saving to DB...";
     try {
-      const res = await fetch("/api/crm/run_rollover", { method: "POST" });
+      const res = await fetch("/api/crm/run_rollover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          ref_date: STATE.selectedDate || undefined,
+        }),
+      });
       if (res.ok) {
-        await loadAllDataFromServer();
-        const a = document.createElement("a");
-        a.href = "/api/crm/download_xlsx";
-        a.download = "CRM_Weekly_Rollover_Plan.xlsx";
-        a.click();
+        await loadAllDataFromServer(STATE.periodYm);
+        if (btn) btn.textContent = "✔ Saved to SQLite DB";
+        setTimeout(() => {
+          if (btn) btn.textContent = "⚡ Save CRM Rollover to DB";
+        }, 2200);
+        return;
       }
     } catch { /* ignore */ }
-    if (btn) btn.textContent = "⚡ Run CRM Rollover & Download XLSX";
+    if (btn) btn.textContent = "⚡ Save CRM Rollover to DB";
+  }
+
+  // Client-side strict filename filter (mirrors server allowlist so unmatched files in a folder are skipped before upload)
+  const CLIENT_ALLOWED_STEMS = new Set([
+    "calendar",
+    "crm",
+    "demand",
+    "exchange rate",
+    "exchange_rate",
+    "exchangerate",
+    "master",
+    "mb51",
+    "mb52",
+    "price",
+    "production plan",
+    "production_plan",
+    "productionplan",
+    "critical_rmpm_input",
+    "critical rmpm input",
+    "critical_rmpm",
+    "manpower requirement",
+    "manpower_requirement",
+    "manpowerrequirement",
+    "executive_4m_deviation_log",
+    "executive 4m deviation log",
+  ]);
+  const CLIENT_ALLOWED_EXTS = new Set([".xlsx", ".xls", ".xlsm", ".csv"]);
+
+  function clientMatchesRequiredInput(file: File): { matched: boolean; relPath: string } {
+    const relPath = ((file as any).webkitRelativePath || file.name || "").replace(/\\/g, "/");
+    const base = (file.name || "").trim();
+    if (!base || base.startsWith("~$") || base.startsWith(".")) return { matched: false, relPath };
+    const dotIdx = base.lastIndexOf(".");
+    if (dotIdx <= 0) return { matched: false, relPath };
+    const ext = base.slice(dotIdx).toLowerCase();
+    if (!CLIENT_ALLOWED_EXTS.has(ext)) return { matched: false, relPath };
+    const stem = base.slice(0, dotIdx).replace(/\s+/g, " ").trim().toLowerCase();
+    if (stem.includes("crm_weekly_rollover") || stem.includes("crm weekly rollover")) {
+      return { matched: false, relPath };
+    }
+    if (CLIENT_ALLOWED_STEMS.has(stem)) {
+      return { matched: true, relPath };
+    }
+    // Check if inside MF1 / MF2 / MF3 / Machining folder or explicitly named as unit attendance
+    const segs = relPath.split("/").map((s: string) => s.trim().toLowerCase()).filter(Boolean);
+    const dirSegs = segs.slice(0, Math.max(0, segs.length - 1));
+    for (const seg of dirSegs) {
+      if (["mf1", "mf-1", "mf 1", "m1", "mini factory 1", "mf2", "mf-2", "mf 2", "m2", "mini factory 2", "mf3", "mf-3", "mf 3", "m3", "mini factory 3", "machining", "m/c", "mc"].includes(seg) || seg.includes("machining")) {
+        return { matched: true, relPath };
+      }
+    }
+    if (/^(mf[\s_-]?[123]|machining)\b/.test(stem)) {
+      return { matched: true, relPath };
+    }
+    return { matched: false, relPath };
+  }
+
+  function populatePeriodSelectors(periodsList: any[]) {
+    if (Array.isArray(periodsList) && periodsList.length > 0) {
+      STATE.periods = periodsList;
+    }
+    const list = STATE.periods || [];
+    const yearsSet = new Set<string>(list.map((p: any) => String(p.year)));
+    const activeYr = String(STATE.periodYm || "2026-12").slice(0, 4);
+    yearsSet.add(activeYr);
+    const yearsSorted = Array.from(yearsSet).sort((a, b) => Number(b) - Number(a));
+
+    // 1. Top Command Bar Year & Month Dropdowns
+    const selDbYr = document.getElementById("sel-db-year") as HTMLSelectElement | null;
+    const selDbMo = document.getElementById("sel-db-month") as HTMLSelectElement | null;
+    if (selDbYr) {
+      selDbYr.innerHTML = yearsSorted.map(y => `<option value="${y}">${y}</option>`).join("");
+      selDbYr.value = activeYr;
+    }
+    if (selDbMo) {
+      const monthsForYr = list.filter((p: any) => String(p.year) === activeYr);
+      if (monthsForYr.length > 0) {
+        selDbMo.innerHTML = monthsForYr
+          .map((p: any) => `<option value="${escHtml(p.period_ym)}">${escHtml(p.label)} (${p.file_count || 0} files)</option>`)
+          .join("");
+        selDbMo.value = STATE.periodYm;
+      } else {
+        selDbMo.innerHTML = `<option value="${escHtml(STATE.periodYm)}">${escHtml(formatYMDisplay(STATE.periodYm))}</option>`;
+      }
+    }
+
+    // 2. Modal Year Filter Dropdown + Period Chips
+    const modalYr = document.getElementById("ifm-year-filter") as HTMLSelectElement | null;
+    if (modalYr) {
+      const prevYr = modalYr.value;
+      modalYr.innerHTML = `<option value="ALL">All Years (${list.length} Months)</option>` +
+        yearsSorted.map(y => `<option value="${y}">Year ${y}</option>`).join("");
+      modalYr.value = (prevYr && (prevYr === "ALL" || yearsSorted.includes(prevYr))) ? prevYr : "ALL";
+    }
+    renderModalPeriodChips();
+  }
+
+  function renderModalPeriodChips() {
+    const chipsBox = document.getElementById("ifm-period-chips");
+    if (!chipsBox) return;
+    const yrFilter = (document.getElementById("ifm-year-filter") as HTMLSelectElement | null)?.value || "ALL";
+    const list = (STATE.periods || []).filter((p: any) => yrFilter === "ALL" || String(p.year) === yrFilter);
+    if (!list.length) {
+      chipsBox.innerHTML = `<span style="font-size:10.5px;color:var(--text-muted);">No monthly databases found for this year. Use "Open / Create Month" above.</span>`;
+      return;
+    }
+    chipsBox.innerHTML = list.map((p: any) => {
+      const isAct = p.period_ym === STATE.periodYm;
+      const badgeTxt = p.has_data ? `${p.file_count} files` : "Empty";
+      return `
+        <button class="ifm-period-chip ${isAct ? "active" : ""}" onclick="switchActivePeriod('${escHtml(p.period_ym)}')">
+          <span>${escHtml(p.label)}</span>
+          <span class="chip-meta">• ${escHtml(badgeTxt)}</span>
+        </button>
+      `;
+    }).join("");
+  }
+
+  async function onDbYearChange(yearStr: string) {
+    const matching = (STATE.periods || []).filter((p: any) => String(p.year) === String(yearStr));
+    if (matching.length > 0) {
+      await switchActivePeriod(matching[0].period_ym);
+    }
+  }
+
+  async function onDbPeriodChange(periodYm: string) {
+    if (!periodYm) return;
+    await switchActivePeriod(periodYm);
+  }
+
+  async function switchActivePeriod(periodYm: string) {
+    STATE.periodYm = periodYm;
+    STATE.selectedDate = "";
+    STATE.mf = "ALL";
+    STATE.line = "ALL";
+    STATE.mpYear = "";
+    STATE.mpMonth = "";
+    setUploadStatusBanner("", "");
+    await loadAllDataFromServer(periodYm);
+    const modal = document.getElementById("modal-input-folder");
+    if (modal && modal.classList.contains("open")) {
+      await refreshInputFolderList();
+    }
+  }
+
+  async function createOrOpenMonthDatabase() {
+    const yr = (document.getElementById("ifm-new-year") as HTMLSelectElement | null)?.value || "2026";
+    const mo = (document.getElementById("ifm-new-month") as HTMLSelectElement | null)?.value || "12";
+    const targetPeriod = `${yr}-${mo}`;
+    setUploadStatusBanner("info", `Creating / opening monthly database for ${formatYMDisplay(targetPeriod)}...`);
+    try {
+      const res = await fetch("/api/periods/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period: targetPeriod }),
+      });
+      const j = await res.json();
+      if (res.ok && j.ok) {
+        if (Array.isArray(j.periods)) populatePeriodSelectors(j.periods);
+        await switchActivePeriod(targetPeriod);
+        setUploadStatusBanner("ok", `✔ Switched to ${formatYMDisplay(targetPeriod)} database. Upload this month's Input Folder below.`);
+      } else {
+        setUploadStatusBanner("err", escHtml(j.error || "Could not create monthly database."));
+      }
+    } catch {
+      setUploadStatusBanner("err", "Network error while creating monthly database.");
+    }
+  }
+
+  function setUploadStatusBanner(type: "" | "ok" | "err" | "info", htmlMsg: string) {
+    const el = document.getElementById("upload-status-msg");
+    if (!el) return;
+    el.className = "ifm-status-banner" + (type ? " " + type : "");
+    el.innerHTML = htmlMsg;
+  }
+
+  function triggerFolderUploadPicker() {
+    const inp = document.getElementById("inp-upload-folder") as HTMLInputElement | null;
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
+  }
+
+  function triggerFilesUploadPicker() {
+    const inp = document.getElementById("inp-upload-files") as HTMLInputElement | null;
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
   }
 
   async function openInputFolderModal() {
@@ -5666,66 +5867,203 @@ export async function bootDashboardEngine() {
     document.getElementById("modal-input-folder")?.classList.remove("open");
   }
 
-  async function refreshInputFolderList() {
-    const box = document.getElementById("input-folder-files-tbody");
-    const pathLbl = document.getElementById("input-folder-path-lbl");
-    if (!box) return;
-    try {
-      const res = await fetch("/api/input_files");
-      const j = await res.json();
-      if (pathLbl && j.folder) pathLbl.textContent = j.folder;
-      const files = j.files || [];
-      box.innerHTML = files.map((f: any) => {
-        const kb = (Number(f.size || 0) / 1024).toFixed(1) + " KB";
-        const dt = f.modified ? new Date(f.modified).toLocaleString("en-IN") : "--";
+  function renderInputFolderStatus(j: any) {
+    const periodLabel = j.period_label || formatYMDisplay(STATE.periodYm);
+    const setTxt = (id: string, txt: string) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = txt;
+    };
+
+    setTxt("ifm-hdr-sub-lbl", `Active Period: ${periodLabel} — Required Excel inputs & outputs stored in this month's SQLite DB`);
+    setTxt("ifm-active-period-badge", periodLabel.toUpperCase());
+    setTxt("ifm-db-period-lbl", periodLabel.toUpperCase());
+    setTxt("input-folder-path-lbl", j.folder || `/Input/Periods/${STATE.periodYm}`);
+
+    if (Array.isArray(j.periods)) {
+      populatePeriodSelectors(j.periods);
+    }
+
+    // 1. Standard Input Files 4-Column Status Grid (matching Screenshot 1)
+    const stdList = j.standard_inputs || [];
+    const presentCount = stdList.filter((s: any) => s.present).length;
+    setTxt("ifm-loaded-count-lbl", `${presentCount} / ${stdList.length}`);
+
+    const mpUnits = j.manpower_units || [];
+    const mpSummaryTxt = mpUnits.map((u: any) => `${u.unit}: ${u.count}`).join(" | ");
+    setTxt("ifm-files-summary-counts", `Manpower Attendance — ${mpSummaryTxt || "No files"}`);
+
+    const gridEl = document.getElementById("ifm-standard-files-grid");
+    if (gridEl) {
+      gridEl.innerHTML = stdList.map((s: any) => {
+        const cls = s.present ? "present" : "missing";
+        const icon = s.present ? "✔" : "!";
+        const statusTxt = s.present ? `${(Number(s.size || 0) / 1024).toFixed(0)} KB` : "Missing";
         return `
-          <tr>
-            <td style="font-weight:800;color:var(--blue)">${escHtml(f.name)}</td>
-            <td class="num">${kb}</td>
-            <td>${escHtml(dt)}</td>
-            <td class="center">
-              <a class="btn-xs" style="text-decoration:none;display:inline-block;" href="/api/download_input_file?name=${encodeURIComponent(f.name)}" download>⬇ Download</a>
-            </td>
-          </tr>
+          <div class="ifm-file-card ${cls}" title="${escHtml(s.description || s.name)}">
+            <div class="ifm-file-card-top">
+              <span class="ifm-file-name">${escHtml(s.name)}</span>
+              <span style="font-size:11px;font-weight:900;color:${s.present ? "#059669" : "#dc2626"};">${icon}</span>
+            </div>
+            <div class="ifm-file-meta">
+              <span>${escHtml(statusTxt)}</span>
+              <span>${s.required ? "Required" : "Optional"}</span>
+            </div>
+          </div>
         `;
       }).join("");
-    } catch {
-      box.innerHTML = `<tr><td colspan="4" class="center">Unable to list Input folder files.</td></tr>`;
+    }
+
+    // 2. Live Persistent SQLite DB Store Cards (matching Screenshot 1 bottom section)
+    const dbGrid = document.getElementById("ifm-db-stores-grid");
+    const dbSum = j.db_summary || {};
+    const crmDb = dbSum.crm_rollover || {};
+    if (dbGrid) {
+      const crmUpdated = crmDb.updated_at ? new Date(crmDb.updated_at).toLocaleString("en-IN") : "Not computed yet";
+      dbGrid.innerHTML = `
+        <div class="ifm-db-card">
+          <div>
+            <div class="ifm-db-card-title">CRM Weekly Rollover Output (SQLite DB)</div>
+            <div class="ifm-db-card-sub">${crmDb.stored ? `${crmDb.row_count} part rows stored in DB (Ref: ${escHtml(crmDb.ref_date || "--")}) • Updated ${escHtml(crmUpdated)}` : "Will compute & save to SQLite DB automatically upon uploading CRM + Calendar + Mb51"}</div>
+          </div>
+          <span class="ifm-db-badge">${crmDb.stored ? "Saved in DB" : "Pending"}</span>
+        </div>
+        <div class="ifm-db-card">
+          <div>
+            <div class="ifm-db-card-title">4M Deviations, Callouts &amp; Manpower Log (SQLite DB)</div>
+            <div class="ifm-db-card-sub">${dbSum.deviations_count || 0} 4M entries • ${dbSum.callouts_count || 0} callout notes • ${dbSum.manpower_actions_count || 0} HR/supervisor logs in ${escHtml(periodLabel)} DB</div>
+          </div>
+          <span class="ifm-db-badge">Auto-Saved</span>
+        </div>
+      `;
+    }
+
+    // 3. Stored files table inside collapsible section
+    const files = j.files || [];
+    setTxt("ifm-all-files-cnt", String(files.length));
+    const box = document.getElementById("input-folder-files-tbody");
+    if (box) {
+      if (!files.length) {
+        box.innerHTML = `<tr><td colspan="4" class="center" style="padding:14px;color:var(--text-muted);">No files uploaded yet for ${escHtml(periodLabel)}. Click "Upload Entire Input Folder" above.</td></tr>`;
+      } else {
+        box.innerHTML = files.map((f: any) => {
+          const kb = (Number(f.size || 0) / 1024).toFixed(1) + " KB";
+          const dt = f.modified ? new Date(f.modified).toLocaleString("en-IN") : "--";
+          const rel = f.relPath || f.name;
+          return `
+            <tr>
+              <td style="font-weight:800;color:var(--blue)">${escHtml(rel)}</td>
+              <td class="num">${kb}</td>
+              <td>${escHtml(dt)}</td>
+              <td class="center">
+                <a class="btn-xs" style="text-decoration:none;display:inline-block;" href="/api/download_input_file?period=${encodeURIComponent(STATE.periodYm)}&path=${encodeURIComponent(rel)}" download>⬇ Download</a>
+              </td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
+    setTxt(
+      "ifm-footer-status",
+      `Database: /Input/Periods/${STATE.periodYm}/executive_mis.db (SQLite WAL) — ${presentCount}/${stdList.length} standard inputs loaded.`
+    );
+  }
+
+  async function refreshInputFolderList() {
+    const box = document.getElementById("input-folder-files-tbody");
+    try {
+      const res = await fetch(`/api/input_files?period=${encodeURIComponent(STATE.periodYm)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const j = await res.json();
+      renderInputFolderStatus(j);
+    } catch (e: any) {
+      setUploadStatusBanner("err", `Unable to load Input folder status (${escHtml(e?.message || "server unreachable")}). Click Reload to retry.`);
+      if (box) {
+        box.innerHTML = `<tr><td colspan="4" class="center">Unable to list Input folder files.</td></tr>`;
+      }
     }
   }
 
-  async function uploadFilesToInputFolder() {
-    const inp = document.getElementById("inp-upload-files") as HTMLInputElement | null;
-    const subf = (document.getElementById("sel-upload-subfolder") as HTMLSelectElement | null)?.value || "";
-    const statusEl = document.getElementById("upload-status-msg");
-    if (!inp || !inp.files || inp.files.length === 0) return;
+  async function reloadActivePeriodData() {
+    setUploadStatusBanner("info", `Reloading ${formatYMDisplay(STATE.periodYm)} from folder & SQLite database...`);
+    await loadAllDataFromServer(STATE.periodYm);
+    await refreshInputFolderList();
+    setUploadStatusBanner("ok", `✔ Reloaded ${formatYMDisplay(STATE.periodYm)} data & database successfully.`);
+  }
+
+  async function handleFolderOrFileUpload(fileList: FileList | null, _isFolder: boolean) {
+    if (!fileList || fileList.length === 0) return;
+
+    const allFiles = Array.from(fileList);
+    const matchedFiles: Array<{ file: File; relPath: string }> = [];
+    const clientSkippedNames: string[] = [];
+
+    allFiles.forEach((file) => {
+      const check = clientMatchesRequiredInput(file);
+      if (check.matched) {
+        matchedFiles.push({ file, relPath: check.relPath });
+      } else {
+        clientSkippedNames.push(file.name);
+      }
+    });
+
+    if (matchedFiles.length === 0) {
+      setUploadStatusBanner(
+        "err",
+        `No matching required Excel files found among the ${allFiles.length} selected file(s). Required filenames: Calendar.xlsx, CRM.xlsx, Demand.xlsx, Exchange Rate.xlsx, Master.xlsx, Mb51.xlsx, MB52.xlsx, Price.xlsx, Production Plan.xlsx, Critical_RMPM_Input.xlsx, Manpower Requirement.xlsx, or Manpower Data/MF1..Machining attendance sheets.`
+      );
+      return;
+    }
+
+    setUploadStatusBanner(
+      "info",
+      `⏳ Uploading ${matchedFiles.length} matched file(s) into ${formatYMDisplay(STATE.periodYm)} (${clientSkippedNames.length} unrelated file(s) ignored)...`
+    );
 
     const fd = new FormData();
-    fd.append("subfolder", subf);
-    Array.from(inp.files).forEach(file => fd.append("files", file));
-    if (statusEl) statusEl.textContent = "Uploading & Rebuilding Engine...";
+    fd.append("period", STATE.periodYm);
+    fd.append("relPaths", JSON.stringify(matchedFiles.map(m => m.relPath)));
+    matchedFiles.forEach((m) => fd.append("files", m.file));
 
     try {
       const res = await fetch("/api/upload_input_files", {
         method: "POST",
         body: fd,
       });
-      if (res.ok) {
-        inp.value = "";
-        await refreshInputFolderList();
-        await loadAllDataFromServer();
-        if (statusEl) statusEl.textContent = "✔ Uploaded to /Input and refreshed all views!";
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        const totalSkipped = clientSkippedNames.length + Number(j.skipped_count || 0);
+        const uploadedList = (j.uploaded || []).map((u: any) => escHtml(u.savedAs)).join(", ");
+        setUploadStatusBanner(
+          "ok",
+          `✔ Uploaded ${j.uploaded_count} matched file(s) to <strong>${escHtml(formatYMDisplay(STATE.periodYm))}</strong> &amp; stored CRM Rollover in SQLite DB` +
+          (totalSkipped > 0 ? ` (${totalSkipped} non-matching file(s) automatically skipped)` : "") +
+          `.<div style="font-weight:600;font-size:10px;margin-top:3px;opacity:0.9;">Saved: ${uploadedList}</div>`
+        );
+        if (j.folder_status) {
+          renderInputFolderStatus(j.folder_status);
+        } else {
+          await refreshInputFolderList();
+        }
+        await loadAllDataFromServer(STATE.periodYm);
       } else {
-        if (statusEl) statusEl.textContent = "Upload failed.";
+        setUploadStatusBanner("err", `Upload failed: ${escHtml(j.error || "Unexpected server error")}`);
       }
-    } catch {
-      if (statusEl) statusEl.textContent = "Upload error.";
+    } catch (e: any) {
+      setUploadStatusBanner("err", `Upload error: ${escHtml(e?.message || "Connection failed")}`);
     }
   }
 
-  async function loadAllDataFromServer() {
-    const res = await fetch("/api/data");
+  async function loadAllDataFromServer(targetPeriod?: string) {
+    const reqPeriod = targetPeriod || STATE.periodYm || "2026-12";
+    const res = await fetch(`/api/data?period=${encodeURIComponent(reqPeriod)}`);
     DATA = await res.json();
+    if (DATA?.meta?.period_ym) {
+      STATE.periodYm = DATA.meta.period_ym;
+    }
+    if (Array.isArray(DATA?.meta?.periods)) {
+      populatePeriodSelectors(DATA.meta.periods);
+    }
     DEV_LIST = Array.isArray(DATA.deviations) ? [...DATA.deviations] : [];
     CALLOUT_NOTES = Array.isArray(DATA.callouts) ? [...DATA.callouts] : [];
     MANPOWER_ACTIONS = DATA.manpower_actions || {};
@@ -5735,11 +6073,31 @@ export async function bootDashboardEngine() {
     if (selTgt) selTgt.value = STATE.targetSrc;
     populateDropdowns();
     renderAll();
+
+    const subMeta = document.getElementById("hdr-sub-meta");
+    if (subMeta && DATA?.meta) {
+      const pLbl = DATA.meta.period_label || formatYMDisplay(STATE.periodYm);
+      const missing = DATA.meta.missing_files || [];
+      if (missing.length > 0) {
+        subMeta.textContent = `Period: ${pLbl} (Empty DB — Missing: ${missing.join(", ")} • Click "Input Folder & Monthly DB" to upload)`;
+      } else {
+        subMeta.textContent = `Period: ${pLbl} • Monthly SQLite DB Active • ${DATA.products?.length || 0} Products • Cutoff: ${CAL_MAP[STATE.selectedDate]?.display || STATE.selectedDate || "--"}`;
+      }
+    }
   }
 
   Object.assign(window, {
     onTopDateChange,
     onFilterChange,
+    onDbYearChange,
+    onDbPeriodChange,
+    switchActivePeriod,
+    createOrOpenMonthDatabase,
+    renderModalPeriodChips,
+    reloadActivePeriodData,
+    triggerFolderUploadPicker,
+    triggerFilesUploadPicker,
+    handleFolderOrFileUpload,
     downloadActiveSnapshot,
     downloadMDSnapshotImage,
     downloadDailyExecSnapshotImage,
@@ -5797,10 +6155,9 @@ export async function bootDashboardEngine() {
     selectDateFromChart,
     renderMissingPriceTab,
     generateExecutivePresentation,
-    runCrmRolloverAndDownload,
+    runCrmRolloverToDb,
     openInputFolderModal,
     closeInputFolderModal,
-    uploadFilesToInputFolder,
     refreshInputFolderList,
   });
 

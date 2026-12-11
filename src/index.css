@@ -1011,3 +1011,394 @@ textarea.f-inp { min-height: 56px; resize: vertical; }
     white-space: normal;
   }
 }
+
+/* ============================================================================
+   MULTI-MONTH DATABASE NAVIGATOR & SCREENSHOT-MATCHED INPUT FOLDER MODAL
+   ============================================================================ */
+.period-nav-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-card);
+  border: 1px solid #0284c7;
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+.period-nav-box label {
+  font-size: 9.5px;
+  font-weight: 800;
+  color: #0284c7;
+  text-transform: uppercase;
+}
+.period-nav-box select {
+  background: transparent;
+  color: var(--text-main);
+  border: none;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  outline: none;
+}
+
+.ifm-card {
+  width: 860px;
+  max-width: 96vw;
+  border-radius: 12px;
+}
+.ifm-hdr {
+  padding: 14px 18px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ifm-hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ifm-hdr-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: rgba(5, 150, 105, 0.12);
+  color: #059669;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+.ifm-hdr-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text-main);
+}
+.ifm-hdr-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+.ifm-body {
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  max-height: 76vh;
+  background: var(--bg-panel);
+}
+
+/* Monthly / Yearly DB Navigator strip inside Modal */
+.ifm-period-bar {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ifm-period-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ifm-period-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ifm-period-chip {
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-main);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+.ifm-period-chip:hover {
+  border-color: #0284c7;
+  color: #0284c7;
+}
+.ifm-period-chip.active {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+.ifm-period-chip .chip-meta {
+  font-size: 9.5px;
+  opacity: 0.85;
+  font-weight: 600;
+}
+
+/* Common Input Folder Banner (Screenshot 1) */
+.ifm-folder-banner {
+  border: 1px solid rgba(2, 132, 199, 0.35);
+  background: rgba(14, 165, 233, 0.06);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ifm-folder-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ifm-folder-banner-title {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0369a1;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+}
+body.dark-theme .ifm-folder-banner-title {
+  color: #38bdf8;
+}
+.ifm-btn-reload {
+  background: #0284c7;
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.ifm-btn-reload:hover {
+  background: #0369a1;
+}
+.ifm-path-box {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #047857;
+  word-break: break-all;
+}
+body.dark-theme .ifm-path-box {
+  color: #34d399;
+}
+
+/* Side-by-side Dashed Dropzones (Screenshot 1) */
+.ifm-drop-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ifm-dropzone {
+  border-radius: 10px;
+  padding: 18px 14px;
+  text-align: center;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+.ifm-dropzone:hover {
+  transform: translateY(-1px);
+}
+.ifm-drop-green {
+  border: 1.8px dashed #10b981;
+  background: rgba(16, 185, 129, 0.05);
+}
+.ifm-drop-green:hover {
+  background: rgba(16, 185, 129, 0.11);
+}
+.ifm-drop-indigo {
+  border: 1.8px dashed #6366f1;
+  background: rgba(99, 102, 241, 0.05);
+}
+.ifm-drop-indigo:hover {
+  background: rgba(99, 102, 241, 0.11);
+}
+.ifm-drop-icon {
+  font-size: 24px;
+  line-height: 1;
+}
+.ifm-drop-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-main);
+}
+.ifm-drop-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  max-width: 310px;
+  line-height: 1.35;
+}
+
+/* Upload status feedback banner */
+.ifm-status-banner {
+  display: none;
+  border-radius: 7px;
+  padding: 8px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+.ifm-status-banner.ok {
+  display: block;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  color: #065f46;
+}
+body.dark-theme .ifm-status-banner.ok {
+  color: #6ee7b7;
+}
+.ifm-status-banner.err {
+  display: block;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #991b1b;
+}
+body.dark-theme .ifm-status-banner.err {
+  color: #fca5a5;
+}
+.ifm-status-banner.info {
+  display: block;
+  background: rgba(14, 165, 233, 0.12);
+  border: 1px solid rgba(14, 165, 233, 0.4);
+  color: #075985;
+}
+body.dark-theme .ifm-status-banner.info {
+  color: #7dd3fc;
+}
+
+/* Standard Input Files 4-Column Status Grid (Screenshot 1) */
+.ifm-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-bottom: 6px;
+}
+.ifm-files-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.ifm-file-card {
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ifm-file-card.present {
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.08);
+}
+.ifm-file-card.missing {
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.06);
+}
+.ifm-file-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.ifm-file-name {
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ifm-file-card.present .ifm-file-name {
+  color: #065f46;
+}
+body.dark-theme .ifm-file-card.present .ifm-file-name {
+  color: #6ee7b7;
+}
+.ifm-file-card.missing .ifm-file-name {
+  color: #b91c1c;
+}
+body.dark-theme .ifm-file-card.missing .ifm-file-name {
+  color: #fca5a5;
+}
+.ifm-file-meta {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+/* Live Persistent SQLite DB Cards (Screenshot 1 bottom cards) */
+.ifm-db-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.ifm-db-card {
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.06);
+  border-radius: 8px;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ifm-db-card-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #4338ca;
+}
+body.dark-theme .ifm-db-card-title {
+  color: #a5b4fc;
+}
+.ifm-db-card-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.ifm-db-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  white-space: nowrap;
+}
+body.dark-theme .ifm-db-badge {
+  color: #34d399;
+}
+
+@media (max-width: 760px) {
+  .ifm-drop-grid,
+  .ifm-db-grid {
+    grid-template-columns: 1fr;
+  }
+  .ifm-files-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+

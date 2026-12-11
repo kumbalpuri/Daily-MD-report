@@ -14,6 +14,13 @@ const DASHBOARD_MARKUP = `
       </div>
 
       <div class="controls-bar">
+        <div class="period-nav-box" title="Navigate to any Year &amp; Month Database">
+          <label for="sel-db-year">Year:</label>
+          <select id="sel-db-year" onchange="onDbYearChange(this.value)"></select>
+          <label for="sel-db-month" style="margin-left:3px;">Month:</label>
+          <select id="sel-db-month" onchange="onDbPeriodChange(this.value)"></select>
+        </div>
+
         <div class="date-selector-box">
           <label for="sel-top-date">Date:</label>
           <select id="sel-top-date" onchange="onTopDateChange(this.value)"></select>
@@ -51,7 +58,7 @@ const DASHBOARD_MARKUP = `
           <option value="RAW">Exact</option>
         </select>
 
-        <button class="tool-btn folder-btn" onclick="openInputFolderModal()" title="Manage Unified /Input Folder &amp; SQLite Database">📂 Input Folder &amp; DB</button>
+        <button class="tool-btn folder-btn" onclick="openInputFolderModal()" title="Upload Input Folder &amp; Navigate Monthly Databases">📂 Input Folder &amp; Monthly DB</button>
         <button class="tool-btn snap-btn" onclick="downloadActiveSnapshot()" title="Download High-Res Executive PNG for MD">📸 MD Snapshot</button>
         <button class="tool-btn" id="btn-kpi-toggle" onclick="toggleKPIRibbon()">👁️ KPIs</button>
         <button class="tool-btn drill-btn" onclick="drillDownAction()" title="Drill Down">⬇ Down</button>
@@ -503,7 +510,7 @@ const DASHBOARD_MARKUP = `
             <span class="panel-title">CRM Weekly Rollover Plan (Week 1 = CRM CB Plan; Week 2+ = Base Plan + Prior Week Delta Carryover)</span>
           </div>
           <div class="panel-tools">
-            <button class="tool-btn snap-btn" id="btn-run-crm-rollover" onclick="runCrmRolloverAndDownload()" title="Execute CRM Rollover Engine on /Input and Download CRM_Weekly_Rollover_Plan.xlsx">⚡ Run CRM Rollover &amp; Download XLSX</button>
+            <button class="tool-btn snap-btn" id="btn-run-crm-rollover" onclick="runCrmRolloverToDb()" title="Compute CRM Weekly Rollover and store output directly in this month's SQLite Database (no Excel file download)">⚡ Save CRM Rollover to DB</button>
             <span class="ctrl-lbl">Line:</span>
             <select id="sel-crm-line" class="slicer" onchange="renderCRMTab()">
               <option value="ALL">All Lines</option>
@@ -531,7 +538,7 @@ const DASHBOARD_MARKUP = `
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="brand-badge" style="background:linear-gradient(135deg,#ea580c,#d97706);">DAILY EXECUTIVE UPDATE</span>
           <span style="font-size:10.5px;font-weight:700;color:var(--text-muted);" id="deu-sub-info">
-            Plan: Production Plan.xlsx • Weekly Rollover: CRM_Weekly_Rollover_Plan.xlsx • Actual: Mb51.xlsx • Click any Date bar/row to drill down to Materials
+            Plan: Production Plan.xlsx • Weekly Rollover: Stored in Monthly SQLite DB • Actual: Mb51.xlsx • Click any Date bar/row to drill down to Materials
           </span>
         </div>
 
@@ -1191,52 +1198,129 @@ const DASHBOARD_MARKUP = `
     </div>
   </div>
 
-  <!-- UNIFIED INPUT FOLDER & DATABASE MANAGER MODAL -->
+  <!-- INPUT FOLDER & MONTHLY DATABASE MANAGER MODAL (MATCHING ATTACHMENT UI) -->
   <div class="modal-backdrop" id="modal-input-folder" onclick="if(event.target===this) closeInputFolderModal()">
-    <div class="modal-card" style="width:780px;">
-      <div class="modal-hdr">
-        <span>📂 Unified Input Folder &amp; SQLite Database Manager (<code id="input-folder-path-lbl">/Input</code>)</span>
-        <button class="btn-xs" onclick="closeInputFolderModal()">✕ Close</button>
+    <div class="modal-card ifm-card">
+      <div class="ifm-hdr">
+        <div class="ifm-hdr-left">
+          <div class="ifm-hdr-icon">📑</div>
+          <div>
+            <div class="ifm-hdr-title">Input Folder &amp; Monthly Database Manager</div>
+            <div class="ifm-hdr-sub" id="ifm-hdr-sub-lbl">Active Period: Dec 2026 — Required Excel inputs &amp; outputs stored per month in SQLite DB</div>
+          </div>
+        </div>
+        <button class="btn-xs" onclick="closeInputFolderModal()" title="Close">✕</button>
       </div>
-      <div style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;overflow-y:auto;max-height:78vh;">
-        <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:6px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
-          <div style="display:flex;flex-direction:column;gap:3px;">
-            <div style="font-weight:800;font-size:11.5px;color:var(--blue);">Upload / Replace Excel Workbooks in Unified Input Folder</div>
-            <div style="font-size:10px;color:var(--text-muted);">All source files (CRM.xlsx, Production Plan.xlsx, Demand.xlsx, Calendar.xlsx, Master.xlsx, Mb51.xlsx, MB52.xlsx, Price.xlsx, Critical_RMPM_Input.xlsx, Executive_4M_Deviation_Log.xlsx, and Manpower Data) live inside one folder.</div>
+
+      <div class="ifm-body">
+        <!-- MONTHLY / YEARLY DATABASE ARCHIVE NAVIGATOR -->
+        <div class="ifm-period-bar">
+          <div class="ifm-period-top">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="font-size:10.5px;font-weight:800;color:var(--blue);text-transform:uppercase;">📅 Monthly Databases by Year:</span>
+              <select id="ifm-year-filter" class="slicer" onchange="renderModalPeriodChips()"></select>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+              <span style="font-size:10px;font-weight:700;color:var(--text-muted);">Create / Open:</span>
+              <select id="ifm-new-year" class="slicer">
+                <option value="2024">2024</option>
+                <option value="2025">2025</option>
+                <option value="2026" selected>2026</option>
+                <option value="2027">2027</option>
+                <option value="2028">2028</option>
+                <option value="2029">2029</option>
+                <option value="2030">2030</option>
+              </select>
+              <select id="ifm-new-month" class="slicer">
+                <option value="01">Jan</option>
+                <option value="02">Feb</option>
+                <option value="03">Mar</option>
+                <option value="04">Apr</option>
+                <option value="05">May</option>
+                <option value="06">Jun</option>
+                <option value="07">Jul</option>
+                <option value="08">Aug</option>
+                <option value="09">Sep</option>
+                <option value="10">Oct</option>
+                <option value="11">Nov</option>
+                <option value="12" selected>Dec</option>
+              </select>
+              <button class="btn-save" style="padding:4px 10px;font-size:10.5px;" onclick="createOrOpenMonthDatabase()">+ Open / Create Month</button>
+            </div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <select id="sel-upload-subfolder" class="slicer">
-              <option value="">Target: /Input (Root)</option>
-              <option value="Manpower Data">Target: /Input/Manpower Data</option>
-              <option value="Manpower Data/MF1">Target: /Input/Manpower Data/MF1</option>
-              <option value="Manpower Data/MF2">Target: /Input/Manpower Data/MF2</option>
-              <option value="Manpower Data/MF3">Target: /Input/Manpower Data/MF3</option>
-              <option value="Manpower Data/Machining">Target: /Input/Manpower Data/Machining</option>
-            </select>
-            <input type="file" id="inp-upload-files" multiple accept=".xlsx,.xls,.csv" class="f-inp" style="width:210px;padding:3px;" />
-            <button class="btn-save" onclick="uploadFilesToInputFolder()">⬆ Upload &amp; Sync</button>
-            <button class="tool-btn snap-btn" onclick="runCrmRolloverAndDownload()">⚡ Rebuild CRM Rollover XLSX</button>
-          </div>
-          <div id="upload-status-msg" style="font-size:10.5px;font-weight:800;color:var(--green);width:100%;"></div>
+          <div class="ifm-period-chips" id="ifm-period-chips"></div>
         </div>
 
-        <div class="table-wrap" style="max-height:380px;border:1px solid var(--border);border-radius:5px;">
-          <table class="data-grid">
-            <thead>
-              <tr>
-                <th>File Name (Relative to /Input)</th>
-                <th class="num">Size</th>
-                <th>Last Modified</th>
-                <th class="center">Action</th>
-              </tr>
-            </thead>
-            <tbody id="input-folder-files-tbody"></tbody>
-          </table>
+        <!-- COMMON INPUT FOLDER BANNER (SCREENSHOT 1) -->
+        <div class="ifm-folder-banner">
+          <div class="ifm-folder-banner-top">
+            <div>
+              <div class="ifm-folder-banner-title">📁 COMMON INPUT FOLDER (<span id="ifm-active-period-badge">DEC 2026</span>)</div>
+              <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">Upload an entire monthly folder below — only files matching required input names are uploaded; unrelated files in the folder are ignored automatically.</div>
+            </div>
+            <button class="ifm-btn-reload" onclick="reloadActivePeriodData()">🔄 Reload from Folder &amp; DB</button>
+          </div>
+          <div class="ifm-path-box" id="input-folder-path-lbl">/Input/Periods/2026-12</div>
         </div>
+
+        <!-- TWO SIDE-BY-SIDE DASHED DROPZONES (SCREENSHOT 1) -->
+        <div class="ifm-drop-grid">
+          <div class="ifm-dropzone ifm-drop-green" onclick="triggerFolderUploadPicker()" title="Select a folder containing your monthly Excel files and Manpower Data subfolders">
+            <div class="ifm-drop-icon">📂</div>
+            <div class="ifm-drop-title">Upload Entire Input Folder</div>
+            <div class="ifm-drop-desc">Pick one folder containing your Excel inputs (and Manpower Data subfolders). Only files whose names match requirements will be uploaded.</div>
+            <input type="file" id="inp-upload-folder" webkitdirectory directory multiple style="display:none;" onchange="handleFolderOrFileUpload(this.files, true)" />
+          </div>
+
+          <div class="ifm-dropzone ifm-drop-indigo" onclick="triggerFilesUploadPicker()" title="Select one or more matching Excel workbooks">
+            <div class="ifm-drop-icon">⬆️</div>
+            <div class="ifm-drop-title">Upload Individual / Multiple Files</div>
+            <div class="ifm-drop-desc">Select one or more .xlsx files (Calendar, CRM, Demand, Master, Mb51, MB52, Price, Production Plan, RMPM, Manpower).</div>
+            <input type="file" id="inp-upload-files" multiple accept=".xlsx,.xls,.xlsm,.csv" style="display:none;" onchange="handleFolderOrFileUpload(this.files, false)" />
+          </div>
+        </div>
+
+        <div id="upload-status-msg" class="ifm-status-banner"></div>
+
+        <!-- STANDARD INPUT FILES 4-COLUMN STATUS CARDS (SCREENSHOT 1) -->
+        <div>
+          <div class="ifm-sec-hdr">
+            <span>EXCEL FILES IN ACTIVE MONTH (<span id="ifm-loaded-count-lbl">0 / 11</span> REQUIRED INPUTS)</span>
+            <span id="ifm-files-summary-counts" style="color:var(--blue);">Manpower: MF1(0) | MF2(0) | MF3(0) | Machining(0)</span>
+          </div>
+          <div class="ifm-files-grid" id="ifm-standard-files-grid"></div>
+        </div>
+
+        <!-- LIVE PERSISTENT SQLITE DATABASE STORES (SCREENSHOT 1 BOTTOM CARDS) -->
+        <div>
+          <div class="ifm-sec-hdr">
+            <span>LIVE PERSISTENT SQLITE DATABASE STORES FOR <span id="ifm-db-period-lbl">DEC 2026</span> (AUTO-SAVED, NO XLSX ROLLOVER FILE GENERATED)</span>
+          </div>
+          <div class="ifm-db-grid" id="ifm-db-stores-grid"></div>
+        </div>
+
+        <!-- STORED FILES LIST FOR ACTIVE MONTH -->
+        <details style="border:1px solid var(--border);border-radius:7px;padding:6px 10px;background:var(--bg-card);">
+          <summary style="cursor:pointer;font-size:11px;font-weight:800;color:var(--text-main);">View All Stored Files in Active Month Folder (<span id="ifm-all-files-cnt">0</span>)</summary>
+          <div class="table-wrap" style="max-height:220px;margin-top:8px;border:1px solid var(--border);border-radius:5px;">
+            <table class="data-grid">
+              <thead>
+                <tr>
+                  <th>File Name (Relative to Active Month)</th>
+                  <th class="num">Size</th>
+                  <th>Last Modified</th>
+                  <th class="center">Action</th>
+                </tr>
+              </thead>
+              <tbody id="input-folder-files-tbody"></tbody>
+            </table>
+          </div>
+        </details>
       </div>
+
       <div class="modal-ftr">
-        <span style="font-size:10px;color:var(--text-muted);">Database: <strong>executive_mis.db (SQLite WAL)</strong> + bidirectional sync with <strong>Executive_4M_Deviation_Log.xlsx</strong></span>
-        <button class="btn-xs" onclick="closeInputFolderModal()">Done</button>
+        <span style="font-size:10.5px;color:var(--text-muted);" id="ifm-footer-status">Upload your monthly Excel folder above to populate &amp; save this month's database.</span>
+        <button class="btn-save" onclick="closeInputFolderModal()">Done</button>
       </div>
     </div>
   </div>
