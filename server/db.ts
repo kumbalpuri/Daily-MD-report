@@ -35,6 +35,19 @@ export function formatPeriodLabel(ym: string): string {
   return `${MONTH_NAMES[mi] || m} ${y}`;
 }
 
+export function getPlantTodayIso(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
 export function getPeriodPaths(periodYm: string) {
   const safeYm = normalizePeriodYm(periodYm);
   const periodDir = path.resolve(PERIODS_ROOT_DIR, safeYm);
@@ -252,7 +265,111 @@ function initPeriodSchema(periodDb: Database.Database) {
       payload_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS daily_plan_entries (
+      plan_key TEXT PRIMARY KEY,
+      date TEXT NOT NULL,
+      mf TEXT NOT NULL,
+      line TEXT NOT NULL,
+      part TEXT NOT NULL,
+      name TEXT NOT NULL,
+      shift_a REAL NOT NULL DEFAULT 0,
+      shift_b REAL NOT NULL DEFAULT 0,
+      shift_c REAL NOT NULL DEFAULT 0,
+      total_qty REAL NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'MANUAL',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS shift_actual_entries (
+      entry_key TEXT PRIMARY KEY,
+      date TEXT NOT NULL,
+      mf TEXT NOT NULL,
+      line TEXT NOT NULL,
+      part TEXT NOT NULL,
+      name TEXT NOT NULL,
+      shift TEXT NOT NULL,
+      plan_qty REAL NOT NULL DEFAULT 0,
+      actual_qty REAL NOT NULL DEFAULT 0,
+      scrap_qty REAL NOT NULL DEFAULT 0,
+      downtime_mins REAL NOT NULL DEFAULT 0,
+      team_leader TEXT NOT NULL DEFAULT '',
+      remarks TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS workflow_audit_log (
+      id TEXT PRIMARY KEY,
+      item_type TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      entry_date TEXT NOT NULL DEFAULT '',
+      mf TEXT NOT NULL DEFAULT '',
+      shift TEXT NOT NULL DEFAULT '',
+      part TEXT NOT NULL DEFAULT '',
+      from_status TEXT NOT NULL DEFAULT '',
+      to_status TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      actor_username TEXT NOT NULL DEFAULT '',
+      actor_name TEXT NOT NULL DEFAULT '',
+      actor_role TEXT NOT NULL DEFAULT '',
+      remark TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
   `);
+
+  // Safe schema migrations for existing per-month SQLite databases
+  const ensureColumns = (table: string, cols: Array<[string, string]>) => {
+    const existing = new Set(
+      (periodDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    for (const [colName, colDef] of cols) {
+      if (!existing.has(colName)) {
+        periodDb.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${colDef}`);
+      }
+    }
+  };
+
+  ensureColumns('shift_actual_entries', [
+    ['workflow_status', "TEXT NOT NULL DEFAULT 'PENDING_SUPERVISOR'"],
+    ['submitted_by', "TEXT NOT NULL DEFAULT ''"],
+    ['supervisor_by', "TEXT NOT NULL DEFAULT ''"],
+    ['supervisor_at', "TEXT NOT NULL DEFAULT ''"],
+    ['supervisor_remark', "TEXT NOT NULL DEFAULT ''"],
+    ['coordinator_by', "TEXT NOT NULL DEFAULT ''"],
+    ['coordinator_at', "TEXT NOT NULL DEFAULT ''"],
+    ['coordinator_decision', "TEXT NOT NULL DEFAULT ''"],
+    ['coordinator_remark', "TEXT NOT NULL DEFAULT ''"],
+    ['mf_manager_by', "TEXT NOT NULL DEFAULT ''"],
+    ['mf_manager_at', "TEXT NOT NULL DEFAULT ''"],
+    ['mf_manager_remark', "TEXT NOT NULL DEFAULT ''"],
+    ['plant_head_by', "TEXT NOT NULL DEFAULT ''"],
+    ['plant_head_at', "TEXT NOT NULL DEFAULT ''"],
+    ['plant_head_remark', "TEXT NOT NULL DEFAULT ''"],
+    ['op_head_by', "TEXT NOT NULL DEFAULT ''"],
+    ['op_head_at', "TEXT NOT NULL DEFAULT ''"],
+    ['op_head_remark', "TEXT NOT NULL DEFAULT ''"],
+    ['is_unplanned', 'INTEGER NOT NULL DEFAULT 0'],
+    ['created_on_date', "TEXT NOT NULL DEFAULT ''"],
+  ]);
+
+  ensureColumns('deviations', [
+    ['Shift', "TEXT NOT NULL DEFAULT 'ALL'"],
+    ['Entry_Date', "TEXT NOT NULL DEFAULT ''"],
+    ['Workflow_Status', "TEXT NOT NULL DEFAULT 'PENDING_MF_MANAGER'"],
+    ['Created_By', "TEXT NOT NULL DEFAULT ''"],
+    ['Created_By_Role', "TEXT NOT NULL DEFAULT ''"],
+    ['Supervisor_By', "TEXT NOT NULL DEFAULT ''"],
+    ['Supervisor_Remark', "TEXT NOT NULL DEFAULT ''"],
+    ['Coordinator_Decision', "TEXT NOT NULL DEFAULT ''"],
+    ['Coordinator_By', "TEXT NOT NULL DEFAULT ''"],
+    ['Coordinator_Remark', "TEXT NOT NULL DEFAULT ''"],
+    ['MF_Manager_By', "TEXT NOT NULL DEFAULT ''"],
+    ['MF_Manager_Remark', "TEXT NOT NULL DEFAULT ''"],
+    ['Plant_Head_By', "TEXT NOT NULL DEFAULT ''"],
+    ['Plant_Head_Remark', "TEXT NOT NULL DEFAULT ''"],
+    ['Op_Head_By', "TEXT NOT NULL DEFAULT ''"],
+    ['Op_Head_Remark', "TEXT NOT NULL DEFAULT ''"],
+  ]);
 }
 
 export function registerPeriodInRegistry(periodYm: string): PeriodRecord {
@@ -458,10 +575,49 @@ export function getDeviationsFromDb(periodYm = DEFAULT_PERIOD_YM): Record<string
     'Escalation': r.Escalation,
     'Status': r.Status,
     'Updated At': r.Updated_At,
+    'Shift': r.Shift || 'ALL',
+    'Entry_Date': r.Entry_Date || '',
+    'Workflow_Status': r.Workflow_Status || 'PENDING_MF_MANAGER',
+    'Created_By': r.Created_By || '',
+    'Created_By_Role': r.Created_By_Role || '',
+    'Supervisor_By': r.Supervisor_By || '',
+    'Supervisor_Remark': r.Supervisor_Remark || '',
+    'Coordinator_Decision': r.Coordinator_Decision || '',
+    'Coordinator_By': r.Coordinator_By || '',
+    'Coordinator_Remark': r.Coordinator_Remark || '',
+    'MF_Manager_By': r.MF_Manager_By || '',
+    'MF_Manager_Remark': r.MF_Manager_Remark || '',
+    'Plant_Head_By': r.Plant_Head_By || '',
+    'Plant_Head_Remark': r.Plant_Head_Remark || '',
+    'Op_Head_By': r.Op_Head_By || '',
+    'Op_Head_Remark': r.Op_Head_Remark || '',
   }));
 }
 
-export function saveDeviationToDb(entry: Record<string, any>, periodYm = DEFAULT_PERIOD_YM) {
+function defaultWorkflowStatusForRole(role: string): string {
+  switch (role) {
+    case 'TEAM_LEADER':
+      return 'PENDING_SUPERVISOR';
+    case 'SHIFT_SUPERVISOR':
+      return 'PENDING_COORDINATOR';
+    case 'PRODUCTION_COORDINATOR':
+      return 'PENDING_MF_MANAGER';
+    case 'MF_MANAGER':
+      return 'PENDING_PLANT_HEAD';
+    case 'PLANT_HEAD':
+      return 'PENDING_OPERATION_HEAD';
+    case 'OPERATION_HEAD':
+      return 'APPROVED_OPERATION_HEAD';
+    default:
+      return 'PENDING_MF_MANAGER';
+  }
+}
+
+export function saveDeviationToDb(
+  entry: Record<string, any>,
+  periodYm = DEFAULT_PERIOD_YM,
+  actor?: { username: string; full_name: string; role: string }
+) {
   const safeYm = normalizePeriodYm(periodYm);
   const pdb = getPeriodDb(safeYm);
   const key = String(entry['Key'] || '').trim();
@@ -469,15 +625,29 @@ export function saveDeviationToDb(entry: Record<string, any>, periodYm = DEFAULT
     return { ok: false, error: 'Missing record Key' };
   }
   const entryId = String(entry['Entry_ID'] || '').trim() || `DEV_${Date.now()}`;
+  const existing = pdb.prepare('SELECT * FROM deviations WHERE Entry_ID = ?').get(entryId) as any;
   const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const actorRole = actor?.role || existing?.Created_By_Role || '';
+  const actorName = actor?.full_name || existing?.Created_By || '';
+
+  const shiftVal = String(entry['Shift'] || existing?.Shift || 'ALL').trim().toUpperCase();
+  const entryDateVal = String(entry['Entry_Date'] || existing?.Entry_Date || '').trim();
+  let wfStatus = existing?.Workflow_Status || defaultWorkflowStatusForRole(actorRole);
+  if (existing && actorRole === 'TEAM_LEADER' && (existing.Workflow_Status === 'RETURNED_TO_TL' || existing.Workflow_Status === 'REJECTED_BY_COORDINATOR')) {
+    wfStatus = 'PENDING_SUPERVISOR';
+  }
+  if (actorRole === 'MF_MANAGER' && entry['mf_manager_submit']) {
+    wfStatus = 'PENDING_PLANT_HEAD';
+  }
+
   const rec = {
     'Entry_ID': entryId,
     'Key': key,
-    'Level': String(entry['Level'] || 'PART').trim(),
-    'Mini Factory': String(entry['Mini Factory'] || '').trim(),
-    'Product Number': String(entry['Product Number'] || '').trim(),
-    'Product Name': String(entry['Product Name'] || '').trim(),
-    '4M Category': String(entry['4M Category'] || 'Machine').trim(),
+    'Level': String(entry['Level'] || existing?.Level || 'PART').trim(),
+    'Mini Factory': String(entry['Mini Factory'] || existing?.Mini_Factory || '').trim(),
+    'Product Number': String(entry['Product Number'] || existing?.Product_Number || '').trim(),
+    'Product Name': String(entry['Product Name'] || existing?.Product_Name || '').trim(),
+    '4M Category': String(entry['4M Category'] || existing?.Category_4M || 'Machine').trim(),
     'Issues': String(entry['Issues'] || '').trim(),
     'Action Taken': String(entry['Action Taken'] || '').trim(),
     'Responsible': String(entry['Responsible'] || '').trim(),
@@ -486,14 +656,33 @@ export function saveDeviationToDb(entry: Record<string, any>, periodYm = DEFAULT
     'Escalation': String(entry['Escalation'] || 'None').trim(),
     'Status': String(entry['Status'] || 'Open').trim(),
     'Updated At': nowStr,
+    'Shift': ['A', 'B', 'C'].includes(shiftVal) ? shiftVal : 'ALL',
+    'Entry_Date': entryDateVal,
+    'Workflow_Status': wfStatus,
+    'Created_By': existing?.Created_By || actorName,
+    'Created_By_Role': existing?.Created_By_Role || actorRole,
+    'Supervisor_By': existing?.Supervisor_By || '',
+    'Supervisor_Remark': existing?.Supervisor_Remark || '',
+    'Coordinator_Decision': existing?.Coordinator_Decision || '',
+    'Coordinator_By': existing?.Coordinator_By || '',
+    'Coordinator_Remark': existing?.Coordinator_Remark || '',
+    'MF_Manager_By': actorRole === 'MF_MANAGER' ? actorName : (existing?.MF_Manager_By || ''),
+    'MF_Manager_Remark': entry['MF_Manager_Remark'] !== undefined ? String(entry['MF_Manager_Remark']).trim() : (existing?.MF_Manager_Remark || ''),
+    'Plant_Head_By': existing?.Plant_Head_By || '',
+    'Plant_Head_Remark': existing?.Plant_Head_Remark || '',
+    'Op_Head_By': existing?.Op_Head_By || '',
+    'Op_Head_Remark': existing?.Op_Head_Remark || '',
   };
 
   pdb.prepare(`
     INSERT OR REPLACE INTO deviations (
       Entry_ID, Key, Level, Mini_Factory, Product_Number, Product_Name,
       Category_4M, Issues, Action_Taken, Responsible, Target_Date,
-      Recoverable, Escalation, Status, Updated_At
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      Recoverable, Escalation, Status, Updated_At,
+      Shift, Entry_Date, Workflow_Status, Created_By, Created_By_Role,
+      Supervisor_By, Supervisor_Remark, Coordinator_Decision, Coordinator_By, Coordinator_Remark,
+      MF_Manager_By, MF_Manager_Remark, Plant_Head_By, Plant_Head_Remark, Op_Head_By, Op_Head_Remark
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rec['Entry_ID'],
     rec['Key'],
@@ -509,8 +698,42 @@ export function saveDeviationToDb(entry: Record<string, any>, periodYm = DEFAULT
     rec['Recoverable'],
     rec['Escalation'],
     rec['Status'],
-    rec['Updated At']
+    rec['Updated At'],
+    rec['Shift'],
+    rec['Entry_Date'],
+    rec['Workflow_Status'],
+    rec['Created_By'],
+    rec['Created_By_Role'],
+    rec['Supervisor_By'],
+    rec['Supervisor_Remark'],
+    rec['Coordinator_Decision'],
+    rec['Coordinator_By'],
+    rec['Coordinator_Remark'],
+    rec['MF_Manager_By'],
+    rec['MF_Manager_Remark'],
+    rec['Plant_Head_By'],
+    rec['Plant_Head_Remark'],
+    rec['Op_Head_By'],
+    rec['Op_Head_Remark']
   );
+
+  if (actor) {
+    recordWorkflowAudit(pdb, {
+      item_type: 'DEVIATION_4M',
+      item_key: rec['Entry_ID'],
+      entry_date: rec['Entry_Date'],
+      mf: rec['Mini Factory'],
+      shift: rec['Shift'],
+      part: rec['Product Number'],
+      from_status: existing?.Workflow_Status || 'NEW',
+      to_status: rec['Workflow_Status'],
+      action: existing ? 'UPDATED_4M' : 'CREATED_4M',
+      actor_username: actor.username,
+      actor_name: actor.full_name,
+      actor_role: actor.role,
+      remark: `${rec['4M Category']}: ${rec['Issues'].slice(0, 140)}`,
+    });
+  }
 
   exportDeviationsDbToExcel(safeYm);
   return { ok: true, record: rec };
@@ -609,6 +832,681 @@ export function saveManpowerActionToDb(
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(uid, unit, empNo, hrStatus, supAction, new Date().toISOString());
   return { ok: true };
+}
+
+// ============================================================================
+// PRODUCTION PLANNER (SHIFT-LEVEL DAILY PLAN) & TEAM LEADER SHIFT ACTUALS CRUD
+// ============================================================================
+export interface DailyPlanEntryRow {
+  plan_key: string;
+  date: string;
+  mf: string;
+  line: string;
+  part: string;
+  name: string;
+  shift_a: number;
+  shift_b: number;
+  shift_c: number;
+  total_qty: number;
+  source: string;
+  updated_at: string;
+}
+
+export interface ShiftActualEntryRow {
+  entry_key: string;
+  date: string;
+  mf: string;
+  line: string;
+  part: string;
+  name: string;
+  shift: 'A' | 'B' | 'C';
+  plan_qty: number;
+  actual_qty: number;
+  scrap_qty: number;
+  downtime_mins: number;
+  team_leader: string;
+  remarks: string;
+  updated_at: string;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ALLOWED_SHIFTS = new Set(['A', 'B', 'C']);
+
+function cleanNonNegNum(val: unknown): number {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Number(n.toFixed(2)) : 0;
+}
+
+export function getDailyPlanEntriesFromDb(periodYm = DEFAULT_PERIOD_YM): DailyPlanEntryRow[] {
+  const pdb = getPeriodDb(periodYm);
+  return pdb
+    .prepare('SELECT * FROM daily_plan_entries ORDER BY date ASC, mf ASC, part ASC')
+    .all() as DailyPlanEntryRow[];
+}
+
+export function saveDailyPlanEntriesToDb(
+  rows: Array<{
+    date: string;
+    mf: string;
+    line?: string;
+    part: string;
+    name?: string;
+    shift_a?: number;
+    shift_b?: number;
+    shift_c?: number;
+    total_qty?: number;
+  }>,
+  periodYm = DEFAULT_PERIOD_YM,
+  source: 'MANUAL' | 'EXCEL' = 'MANUAL'
+) {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  const now = new Date().toISOString();
+
+  const stmt = pdb.prepare(`
+    INSERT OR REPLACE INTO daily_plan_entries (
+      plan_key, date, mf, line, part, name, shift_a, shift_b, shift_c, total_qty, source, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  let savedCount = 0;
+  const tx = pdb.transaction((items: typeof rows) => {
+    for (const r of items) {
+      const date = String(r.date || '').trim();
+      const mf = String(r.mf || '').trim();
+      const part = String(r.part || '').trim();
+      if (!ISO_DATE_RE.test(date) || !mf || !part) continue;
+      const sA = cleanNonNegNum(r.shift_a);
+      const sB = cleanNonNegNum(r.shift_b);
+      const sC = cleanNonNegNum(r.shift_c);
+      const sumShift = Number((sA + sB + sC).toFixed(2));
+      const explicitTot = cleanNonNegNum(r.total_qty);
+      const tot = sumShift > 0 ? sumShift : explicitTot;
+      const planKey = `${date}::${mf}::${part}`;
+      stmt.run(
+        planKey,
+        date,
+        mf,
+        String(r.line || mf).trim(),
+        part,
+        String(r.name || part).trim(),
+        sA,
+        sB,
+        sC,
+        tot,
+        source,
+        now
+      );
+      savedCount++;
+    }
+  });
+
+  tx(Array.isArray(rows) ? rows : []);
+  updatePeriodStatsInRegistry(safeYm);
+  return { ok: true, saved_count: savedCount, updated_at: now };
+}
+
+export function deleteDailyPlanEntryFromDb(date: string, mf: string, part: string, periodYm = DEFAULT_PERIOD_YM) {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  const planKey = `${String(date || '').trim()}::${String(mf || '').trim()}::${String(part || '').trim()}`;
+  pdb.prepare('DELETE FROM daily_plan_entries WHERE plan_key = ?').run(planKey);
+  return { ok: true };
+}
+
+export function clearDailyPlanEntriesInDb(periodYm = DEFAULT_PERIOD_YM) {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  pdb.prepare('DELETE FROM daily_plan_entries').run();
+}
+
+export function exportMergedPlanRowsToWorkbook(
+  allRows: Array<{
+    date: string;
+    mf: string;
+    line: string;
+    part: string;
+    name: string;
+    shift_a: number;
+    shift_b: number;
+    shift_c: number;
+    plan_qty: number;
+  }>,
+  periodYm = DEFAULT_PERIOD_YM
+) {
+  try {
+    const safeYm = normalizePeriodYm(periodYm);
+    const { periodDir } = getPeriodPaths(safeYm);
+    const prodPlanPath = path.resolve(periodDir, 'Production Plan.xlsx');
+    if (!prodPlanPath.startsWith(periodDir + path.sep)) return;
+
+    const byMf: Record<string, any[]> = {};
+    for (const r of allRows) {
+      const mf = String(r.mf || 'MF1').trim();
+      if (!byMf[mf]) byMf[mf] = [];
+      byMf[mf].push({
+        'Date': r.date,
+        'Mini Factory': mf,
+        'Line': r.line || mf,
+        'Product Number': r.part,
+        'Product Name': r.name || r.part,
+        'A': cleanNonNegNum(r.shift_a),
+        'B': cleanNonNegNum(r.shift_b),
+        'C': cleanNonNegNum(r.shift_c),
+        'Total': cleanNonNegNum(r.plan_qty),
+      });
+    }
+
+    const wb = XLSX.utils.book_new();
+    const sheetOrder = ['MF1', 'MF2', 'MF3', 'Machining'];
+    const allMfs = Array.from(new Set([...sheetOrder.filter((m) => byMf[m]?.length), ...Object.keys(byMf)]));
+    for (const mfName of allMfs) {
+      const rowsForSheet = (byMf[mfName] || []).sort((a, b) =>
+        String(a['Date']).localeCompare(String(b['Date'])) || String(a['Product Number']).localeCompare(String(b['Product Number']))
+      );
+      if (rowsForSheet.length > 0) {
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rowsForSheet), mfName.slice(0, 31));
+      }
+    }
+    if (wb.SheetNames.length > 0) {
+      XLSX.writeFile(wb, prodPlanPath);
+    }
+  } catch (e) {
+    console.warn('[DB] Could not sync Production Plan.xlsx:', e);
+  }
+}
+
+export function getShiftActualsFromDb(periodYm = DEFAULT_PERIOD_YM): ShiftActualEntryRow[] {
+  const pdb = getPeriodDb(periodYm);
+  return pdb
+    .prepare('SELECT * FROM shift_actual_entries ORDER BY date DESC, mf ASC, shift ASC, part ASC')
+    .all() as ShiftActualEntryRow[];
+}
+
+function recordWorkflowAudit(
+  pdb: Database.Database,
+  ev: {
+    item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M';
+    item_key: string;
+    entry_date: string;
+    mf: string;
+    shift: string;
+    part: string;
+    from_status: string;
+    to_status: string;
+    action: string;
+    actor_username: string;
+    actor_name: string;
+    actor_role: string;
+    remark: string;
+  }
+) {
+  const id = `AUD_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  pdb.prepare(`
+    INSERT INTO workflow_audit_log (
+      id, item_type, item_key, entry_date, mf, shift, part,
+      from_status, to_status, action, actor_username, actor_name, actor_role, remark, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    ev.item_type,
+    ev.item_key,
+    ev.entry_date,
+    ev.mf,
+    ev.shift,
+    ev.part,
+    ev.from_status,
+    ev.to_status,
+    ev.action,
+    ev.actor_username,
+    ev.actor_name,
+    ev.actor_role,
+    String(ev.remark || '').slice(0, 500),
+    new Date().toISOString()
+  );
+}
+
+export function getWorkflowAuditLogFromDb(periodYm = DEFAULT_PERIOD_YM, limit = 250) {
+  const pdb = getPeriodDb(periodYm);
+  return pdb
+    .prepare('SELECT * FROM workflow_audit_log ORDER BY created_at DESC LIMIT ?')
+    .all(Math.max(1, Math.min(1000, Number(limit) || 250))) as any[];
+}
+
+export function saveShiftActualsToDb(
+  entries: Array<{
+    date: string;
+    mf: string;
+    line?: string;
+    part: string;
+    name?: string;
+    shift: string;
+    plan_qty?: number;
+    actual_qty?: number;
+    scrap_qty?: number;
+    downtime_mins?: number;
+    team_leader?: string;
+    remarks?: string;
+    is_unplanned?: boolean | number;
+  }>,
+  periodYm = DEFAULT_PERIOD_YM,
+  actor?: { username: string; full_name: string; role: string }
+) {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  const now = new Date().toISOString();
+  const todayIso = getPlantTodayIso();
+
+  const existingStmt = pdb.prepare('SELECT * FROM shift_actual_entries WHERE entry_key = ?');
+  const upsertStmt = pdb.prepare(`
+    INSERT INTO shift_actual_entries (
+      entry_key, date, mf, line, part, name, shift, plan_qty, actual_qty, scrap_qty, downtime_mins,
+      team_leader, remarks, updated_at, workflow_status, submitted_by, is_unplanned, created_on_date
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(entry_key) DO UPDATE SET
+      line = excluded.line,
+      name = excluded.name,
+      plan_qty = excluded.plan_qty,
+      actual_qty = excluded.actual_qty,
+      scrap_qty = excluded.scrap_qty,
+      downtime_mins = excluded.downtime_mins,
+      team_leader = excluded.team_leader,
+      remarks = excluded.remarks,
+      updated_at = excluded.updated_at,
+      workflow_status = excluded.workflow_status,
+      submitted_by = excluded.submitted_by,
+      is_unplanned = excluded.is_unplanned
+  `);
+
+  let savedCount = 0;
+  let skippedLocked = 0;
+  let skippedPastDay = 0;
+  const tx = pdb.transaction((items: typeof entries) => {
+    for (const e of items) {
+      const date = String(e.date || '').trim();
+      const mf = String(e.mf || '').trim();
+      const part = String(e.part || '').trim();
+      const shift = String(e.shift || '').trim().toUpperCase();
+      if (!ISO_DATE_RE.test(date) || !mf || !part || !ALLOWED_SHIFTS.has(shift)) continue;
+
+      // Same-day edit guard for Team Leaders: editable only for today's date, locked once next day arrives
+      if (actor?.role === 'TEAM_LEADER' && date !== todayIso) {
+        skippedPastDay++;
+        continue;
+      }
+
+      const entryKey = `${date}::${mf}::${part}::${shift}`;
+      const prev = existingStmt.get(entryKey) as any;
+
+      // Team Leaders cannot overwrite an entry that has already been verified/accepted downstream
+      const tlEditableStatuses = new Set(['', 'PENDING_SUPERVISOR', 'RETURNED_TO_TL', 'REJECTED_BY_COORDINATOR']);
+      if (actor?.role === 'TEAM_LEADER' && prev && !tlEditableStatuses.has(String(prev.workflow_status || ''))) {
+        skippedLocked++;
+        continue;
+      }
+
+      let nextStatus = prev?.workflow_status || 'PENDING_SUPERVISOR';
+      if (!prev || actor?.role === 'TEAM_LEADER') {
+        nextStatus = 'PENDING_SUPERVISOR';
+      }
+
+      const planQty = cleanNonNegNum(e.plan_qty);
+      const actualQty = cleanNonNegNum(e.actual_qty);
+      const scrapQty = cleanNonNegNum(e.scrap_qty);
+      const dtMins = cleanNonNegNum(e.downtime_mins);
+      const isUnplanned = (e.is_unplanned ? 1 : 0) || (prev?.is_unplanned ? 1 : 0) || (planQty <= 0 ? 1 : 0);
+      const createdOnDate = String(prev?.created_on_date || todayIso);
+
+      const tlName = String(e.team_leader || actor?.full_name || prev?.team_leader || '').trim().slice(0, 80);
+      const submitter = actor?.username || prev?.submitted_by || tlName;
+      const remText = String(e.remarks || '').trim().slice(0, 500);
+
+      upsertStmt.run(
+        entryKey,
+        date,
+        mf,
+        String(e.line || mf).trim(),
+        part,
+        String(e.name || part).trim(),
+        shift,
+        planQty,
+        actualQty,
+        scrapQty,
+        dtMins,
+        tlName,
+        remText,
+        now,
+        nextStatus,
+        submitter,
+        isUnplanned,
+        createdOnDate
+      );
+
+      if (actor) {
+        const tag = isUnplanned ? ' [Unplanned Part]' : '';
+        const changeNote = prev
+          ? `TL Qty: ${cleanNonNegNum(prev.actual_qty)} → ${actualQty} (Plan: ${planQty})${tag}${remText ? ` | ${remText}` : ''}`
+          : `TL Qty: ${actualQty} (Plan: ${planQty})${tag}${remText ? ` | ${remText}` : ''}`;
+        recordWorkflowAudit(pdb, {
+          item_type: 'SHIFT_ACTUAL',
+          item_key: entryKey,
+          entry_date: date,
+          mf,
+          shift,
+          part,
+          from_status: prev?.workflow_status || 'NEW',
+          to_status: nextStatus,
+          action: prev ? 'EDITED_SHIFT_ENTRY' : (isUnplanned ? 'ADDED_UNPLANNED_ENTRY' : 'SUBMITTED_SHIFT_ENTRY'),
+          actor_username: actor.username,
+          actor_name: actor.full_name,
+          actor_role: actor.role,
+          remark: changeNote.slice(0, 500),
+        });
+      }
+
+      savedCount++;
+    }
+  });
+
+  tx(Array.isArray(entries) ? entries : []);
+  updatePeriodStatsInRegistry(safeYm);
+  return {
+    ok: true,
+    saved_count: savedCount,
+    skipped_locked: skippedLocked,
+    skipped_past_day: skippedPastDay,
+    server_today: todayIso,
+    updated_at: now,
+  };
+}
+
+export function applyWorkflowTransition(
+  params: {
+    item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M';
+    item_key: string;
+    action: string;
+    remark?: string;
+    // Optional MF Manager 4M updates
+    mf_4m_update?: {
+      category_4m?: string;
+      issues?: string;
+      action_taken?: string;
+      responsible?: string;
+      target_date?: string;
+      recoverable?: string;
+      escalation?: string;
+      status?: string;
+    };
+  },
+  actor: { username: string; full_name: string; role: string; assigned_mf: string; assigned_shift: string },
+  periodYm = DEFAULT_PERIOD_YM
+): { ok: boolean; error?: string; from_status?: string; to_status?: string } {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  const now = new Date().toISOString();
+  const remark = String(params.remark || '').trim().slice(0, 500);
+  const action = String(params.action || '').trim().toUpperCase();
+  const itemKey = String(params.item_key || '').trim();
+
+  if (!itemKey) return { ok: false, error: 'Missing item key.' };
+
+  const normalizeMf = (v: string) => {
+    const up = String(v || '').trim().toUpperCase();
+    if (up === 'M1' || up === 'MF1') return 'MF1';
+    if (up === 'M2' || up === 'MF2') return 'MF2';
+    if (up === 'M3' || up === 'MF3') return 'MF3';
+    if (up.includes('MACHINING') || up === 'M/C') return 'Machining';
+    return v;
+  };
+  const checkMfScope = (targetMf: string) => {
+    if (actor.assigned_mf === 'ALL') return true;
+    return normalizeMf(actor.assigned_mf) === normalizeMf(targetMf);
+  };
+  const checkShiftScope = (targetShift: string) => {
+    if (actor.assigned_shift === 'ALL') return true;
+    return actor.assigned_shift.toUpperCase() === String(targetShift || '').toUpperCase();
+  };
+
+  if (params.item_type === 'SHIFT_ACTUAL') {
+    const row = pdb.prepare('SELECT * FROM shift_actual_entries WHERE entry_key = ?').get(itemKey) as any;
+    if (!row) return { ok: false, error: 'Shift entry not found.' };
+
+    const fromStatus = String(row.workflow_status || 'PENDING_SUPERVISOR');
+    let toStatus = '';
+    let updateSql = '';
+    let updateVals: any[] = [];
+
+    if (actor.role === 'SHIFT_SUPERVISOR') {
+      if (!checkShiftScope(row.shift)) {
+        return { ok: false, error: `You can only verify Shift ${actor.assigned_shift} entries.` };
+      }
+      if (action === 'VERIFY') {
+        toStatus = 'PENDING_COORDINATOR';
+      } else if (action === 'RETURN') {
+        toStatus = 'RETURNED_TO_TL';
+      } else {
+        return { ok: false, error: 'Shift Supervisor can only VERIFY or RETURN shift entries.' };
+      }
+      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, supervisor_by = ?, supervisor_at = ?, supervisor_remark = ?, updated_at = ? WHERE entry_key = ?';
+      updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
+    } else if (actor.role === 'PRODUCTION_COORDINATOR') {
+      if (!checkMfScope(row.mf)) {
+        return { ok: false, error: `You can only accept/reject entries for ${actor.assigned_mf}.` };
+      }
+      if (action === 'ACCEPT') {
+        toStatus = 'PENDING_MF_MANAGER';
+      } else if (action === 'REJECT') {
+        toStatus = 'REJECTED_BY_COORDINATOR';
+      } else {
+        return { ok: false, error: 'Production Coordinator can only ACCEPT or REJECT entries.' };
+      }
+      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, coordinator_by = ?, coordinator_at = ?, coordinator_decision = ?, coordinator_remark = ?, updated_at = ? WHERE entry_key = ?';
+      updateVals = [toStatus, actor.full_name, now, action, remark, now, itemKey];
+    } else if (actor.role === 'MF_MANAGER') {
+      if (!checkMfScope(row.mf)) {
+        return { ok: false, error: `You can only manage entries for ${actor.assigned_mf}.` };
+      }
+      if (action === 'APPROVE_ESCALATE') {
+        toStatus = 'PENDING_PLANT_HEAD';
+      } else if (action === 'RETURN') {
+        toStatus = 'PENDING_COORDINATOR';
+      } else {
+        return { ok: false, error: 'Mini Factory Manager can APPROVE_ESCALATE or RETURN entries.' };
+      }
+      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, mf_manager_by = ?, mf_manager_at = ?, mf_manager_remark = ?, updated_at = ? WHERE entry_key = ?';
+      updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
+    } else if (actor.role === 'PLANT_HEAD') {
+      if (action === 'APPROVE_TO_OP_HEAD') {
+        toStatus = 'PENDING_OPERATION_HEAD';
+      } else if (action === 'FINAL_APPROVE') {
+        toStatus = 'APPROVED_OPERATION_HEAD';
+      } else if (action === 'RETURN') {
+        toStatus = 'PENDING_MF_MANAGER';
+      } else {
+        return { ok: false, error: 'Plant Head can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
+      }
+      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, plant_head_by = ?, plant_head_at = ?, plant_head_remark = ?, updated_at = ? WHERE entry_key = ?';
+      updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
+    } else if (actor.role === 'OPERATION_HEAD') {
+      if (action === 'FINAL_APPROVE') {
+        toStatus = 'APPROVED_OPERATION_HEAD';
+      } else if (action === 'RETURN') {
+        toStatus = 'PENDING_PLANT_HEAD';
+      } else {
+        return { ok: false, error: 'Operation Head can FINAL_APPROVE or RETURN.' };
+      }
+      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, op_head_by = ?, op_head_at = ?, op_head_remark = ?, updated_at = ? WHERE entry_key = ?';
+      updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
+    } else {
+      return { ok: false, error: 'Your role cannot approve workflow items.' };
+    }
+
+    pdb.prepare(updateSql).run(...updateVals);
+    recordWorkflowAudit(pdb, {
+      item_type: 'SHIFT_ACTUAL',
+      item_key: itemKey,
+      entry_date: row.date,
+      mf: row.mf,
+      shift: row.shift,
+      part: row.part,
+      from_status: fromStatus,
+      to_status: toStatus,
+      action,
+      actor_username: actor.username,
+      actor_name: actor.full_name,
+      actor_role: actor.role,
+      remark,
+    });
+    return { ok: true, from_status: fromStatus, to_status: toStatus };
+  }
+
+  // item_type === 'DEVIATION_4M'
+  const dev = pdb.prepare('SELECT * FROM deviations WHERE Entry_ID = ?').get(itemKey) as any;
+  if (!dev) return { ok: false, error: '4M Deviation record not found.' };
+
+  const fromStatus = String(dev.Workflow_Status || 'PENDING_MF_MANAGER');
+  let toStatus = '';
+  const nowShort = now.slice(0, 16).replace('T', ' ');
+
+  if (actor.role === 'SHIFT_SUPERVISOR') {
+    if (dev.Shift && dev.Shift !== 'ALL' && !checkShiftScope(dev.Shift)) {
+      return { ok: false, error: `You can only verify Shift ${actor.assigned_shift} 4M issues.` };
+    }
+    if (action === 'VERIFY') toStatus = 'PENDING_COORDINATOR';
+    else if (action === 'RETURN') toStatus = 'RETURNED_TO_TL';
+    else return { ok: false, error: 'Shift Supervisor can only VERIFY or RETURN.' };
+    pdb.prepare(
+      'UPDATE deviations SET Workflow_Status = ?, Supervisor_By = ?, Supervisor_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
+    ).run(toStatus, actor.full_name, remark, nowShort, itemKey);
+  } else if (actor.role === 'PRODUCTION_COORDINATOR') {
+    if (!checkMfScope(dev.Mini_Factory)) {
+      return { ok: false, error: `You can only accept/reject deviations for ${actor.assigned_mf}.` };
+    }
+    if (action === 'ACCEPT') toStatus = 'PENDING_MF_MANAGER';
+    else if (action === 'REJECT') toStatus = 'REJECTED_BY_COORDINATOR';
+    else return { ok: false, error: 'Production Coordinator can only ACCEPT or REJECT deviations.' };
+    pdb.prepare(
+      'UPDATE deviations SET Workflow_Status = ?, Coordinator_Decision = ?, Coordinator_By = ?, Coordinator_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
+    ).run(toStatus, action, actor.full_name, remark, nowShort, itemKey);
+  } else if (actor.role === 'MF_MANAGER') {
+    if (!checkMfScope(dev.Mini_Factory)) {
+      return { ok: false, error: `You can only manage 4M deviations for ${actor.assigned_mf}.` };
+    }
+    if (action === 'APPROVE_ESCALATE') toStatus = 'PENDING_PLANT_HEAD';
+    else if (action === 'RETURN') toStatus = 'PENDING_COORDINATOR';
+    else return { ok: false, error: 'Mini Factory Manager can APPROVE_ESCALATE or RETURN.' };
+
+    const u = params.mf_4m_update || {};
+    pdb.prepare(`
+      UPDATE deviations SET
+        Workflow_Status = ?,
+        Category_4M = ?,
+        Issues = ?,
+        Action_Taken = ?,
+        Responsible = ?,
+        Target_Date = ?,
+        Recoverable = ?,
+        Escalation = ?,
+        Status = ?,
+        MF_Manager_By = ?,
+        MF_Manager_Remark = ?,
+        Updated_At = ?
+      WHERE Entry_ID = ?
+    `).run(
+      toStatus,
+      String(u.category_4m || dev.Category_4M || 'Machine').trim(),
+      String(u.issues !== undefined ? u.issues : dev.Issues).trim(),
+      String(u.action_taken !== undefined ? u.action_taken : dev.Action_Taken).trim(),
+      String(u.responsible !== undefined ? u.responsible : dev.Responsible).trim(),
+      String(u.target_date !== undefined ? u.target_date : dev.Target_Date).trim(),
+      String(u.recoverable || dev.Recoverable || 'Yes').trim(),
+      String(u.escalation || dev.Escalation || 'None').trim(),
+      String(u.status || dev.Status || 'Open').trim(),
+      actor.full_name,
+      remark,
+      nowShort,
+      itemKey
+    );
+  } else if (actor.role === 'PLANT_HEAD') {
+    if (action === 'APPROVE_TO_OP_HEAD') toStatus = 'PENDING_OPERATION_HEAD';
+    else if (action === 'FINAL_APPROVE') toStatus = 'APPROVED_OPERATION_HEAD';
+    else if (action === 'RETURN') toStatus = 'PENDING_MF_MANAGER';
+    else return { ok: false, error: 'Plant Head can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
+    pdb.prepare(
+      'UPDATE deviations SET Workflow_Status = ?, Plant_Head_By = ?, Plant_Head_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
+    ).run(toStatus, actor.full_name, remark, nowShort, itemKey);
+  } else if (actor.role === 'OPERATION_HEAD') {
+    if (action === 'FINAL_APPROVE') toStatus = 'APPROVED_OPERATION_HEAD';
+    else if (action === 'RETURN') toStatus = 'PENDING_PLANT_HEAD';
+    else return { ok: false, error: 'Operation Head can FINAL_APPROVE or RETURN.' };
+    pdb.prepare(
+      'UPDATE deviations SET Workflow_Status = ?, Op_Head_By = ?, Op_Head_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
+    ).run(toStatus, actor.full_name, remark, nowShort, itemKey);
+  } else {
+    return { ok: false, error: 'Your role cannot perform workflow actions on 4M deviations.' };
+  }
+
+  recordWorkflowAudit(pdb, {
+    item_type: 'DEVIATION_4M',
+    item_key: itemKey,
+    entry_date: dev.Entry_Date || '',
+    mf: dev.Mini_Factory || '',
+    shift: dev.Shift || 'ALL',
+    part: dev.Product_Number || '',
+    from_status: fromStatus,
+    to_status: toStatus,
+    action,
+    actor_username: actor.username,
+    actor_name: actor.full_name,
+    actor_role: actor.role,
+    remark,
+  });
+
+  try {
+    exportDeviationsDbToExcel(safeYm);
+  } catch (err) {
+    console.warn('[DB] Non-fatal Excel export warning after 4M workflow update:', err);
+  }
+  return { ok: true, from_status: fromStatus, to_status: toStatus };
+}
+
+export function applyBulkWorkflowTransitions(
+  items: Array<{ item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M'; item_key: string }>,
+  action: string,
+  remark: string,
+  actor: { username: string; full_name: string; role: string; assigned_mf: string; assigned_shift: string },
+  periodYm = DEFAULT_PERIOD_YM
+): { ok: boolean; updated_count: number; failed_count: number; errors: string[] } {
+  const safeYm = normalizePeriodYm(periodYm);
+  let updatedCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  for (const it of items) {
+    const res = applyWorkflowTransition(
+      {
+        item_type: it.item_type,
+        item_key: it.item_key,
+        action,
+        remark,
+      },
+      actor,
+      safeYm
+    );
+    if (res.ok) {
+      updatedCount++;
+    } else {
+      failedCount++;
+      if (res.error && errors.length < 5) errors.push(res.error);
+    }
+  }
+
+  return {
+    ok: updatedCount > 0,
+    updated_count: updatedCount,
+    failed_count: failedCount,
+    errors,
+  };
 }
 
 export function saveCrmRolloverToDb(

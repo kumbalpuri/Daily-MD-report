@@ -23,8 +23,46 @@ import {
   deleteCalloutFromDb,
   saveManpowerActionToDb,
   syncDeviationsFromExcelToDb,
+  saveDailyPlanEntriesToDb,
+  deleteDailyPlanEntryFromDb,
+  exportMergedPlanRowsToWorkbook,
+  saveShiftActualsToDb,
+  getShiftActualsFromDb,
+  applyWorkflowTransition,
+  applyBulkWorkflowTransitions,
+  getWorkflowAuditLogFromDb,
 } from './server/db.ts';
-import { buildStrictData, computeAndStoreCrmRollover } from './server/engine.ts';
+import {
+  buildStrictData,
+  buildScopedDataForUser,
+  computeAndStoreCrmRollover,
+  loadMergedProductionPlanRows,
+  syncMergedProductionPlanToExcel,
+  importUploadedProductionPlanToDb,
+} from './server/engine.ts';
+import {
+  getAuthBootstrapStatus,
+  bootstrapFirstRunAdmin,
+  loginWithCredentials,
+  getUserBySessionToken,
+  revokeSessionToken,
+  listAllUsers,
+  createUserAccount,
+  updateUserPasswordOrStatus,
+  mfMatches,
+  shiftMatches,
+  type SafeUser,
+  type UserRole,
+} from './server/auth.ts';
+
+declare global {
+  namespace Express {
+    interface Request {
+      authUser?: SafeUser;
+      authToken?: string;
+    }
+  }
+}
 
 try {
   ensureDefaultInputFolderFiles();
@@ -37,9 +75,52 @@ const uploadMemory = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: 30 * 1024 * 1024, // 30 MB per file
-    files: 250, // Allow scanning full folders containing many files before strict filtering
+    files: 250,
   },
 });
+
+function extractBearerToken(req: express.Request): string {
+  const hdr = String(req.headers.authorization || '').trim();
+  if (hdr.toLowerCase().startsWith('bearer ')) {
+    return hdr.slice(7).trim();
+  }
+  return '';
+}
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: 'Authentication required. Please sign in.' });
+    return;
+  }
+  const user = getUserBySessionToken(token);
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'Session expired or invalid. Please sign in again.' });
+    return;
+  }
+  req.authUser = user;
+  req.authToken = token;
+  next();
+}
+
+function requireRoles(allowed: UserRole[]) {
+  const set = new Set<UserRole>(allowed);
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    if (!set.has(user.role)) {
+      res.status(403).json({
+        ok: false,
+        error: `Access denied for role ${user.role_label}.`,
+      });
+      return;
+    }
+    next();
+  };
+}
 
 function buildInputFilesStatus(periodYm: string) {
   const safeYm = normalizePeriodYm(periodYm);
@@ -75,7 +156,6 @@ function buildInputFilesStatus(periodYm: string) {
   }
   scanDir(periodDir);
 
-  // Build standard input cards status (like Screenshot 1)
   const standardInputs = STANDARD_INPUT_SPECS.filter((s) => s.id !== 'dev_log').map((spec) => {
     const searchDir = spec.targetSubdir ? path.join(periodDir, spec.targetSubdir) : periodDir;
     let matchedFile: { name: string; relPath: string; size: number; modified: string } | null = null;
@@ -112,7 +192,6 @@ function buildInputFilesStatus(periodYm: string) {
     };
   });
 
-  // Check Manpower unit subfolders
   const manpowerUnits = ['MF1', 'MF2', 'MF3', 'Machining'].map((unit) => {
     const uDir = path.join(manpowerDir, unit);
     let count = 0;
@@ -146,8 +225,109 @@ async function startServer() {
 
   app.use(express.json({ limit: '5mb' }));
 
+  // ==========================================================================
+  // AUTHENTICATION & ROLE-BASED ACCESS MANAGEMENT APIs
+  // ==========================================================================
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({ ok: true, ...getAuthBootstrapStatus() });
+  });
+
+  app.post('/api/auth/bootstrap', (req, res) => {
+    try {
+      const result = bootstrapFirstRunAdmin({
+        username: String(req.body?.username || ''),
+        full_name: String(req.body?.full_name || ''),
+        password: String(req.body?.password || ''),
+        seed_plant_roles: Boolean(req.body?.seed_plant_roles),
+        directory_password: req.body?.directory_password ? String(req.body.directory_password) : undefined,
+      });
+      if (!result.ok) {
+        const statusCode = result.error?.includes('already initialized') ? 409 : 400;
+        res.status(statusCode).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || 'Bootstrap failed' });
+    }
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    try {
+      const result = loginWithCredentials(
+        String(req.body?.username || ''),
+        String(req.body?.password || ''),
+        req.body?.shift ? String(req.body.shift) : undefined
+      );
+      if (!result.ok) {
+        res.status(401).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || 'Login failed' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({ ok: true, user: req.authUser });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    if (req.authToken) revokeSessionToken(req.authToken);
+    res.json({ ok: true });
+  });
+
+  // User Directory & Credential Administration (Operation Head & Plant Head only)
+  app.get('/api/users', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (_req, res) => {
+    res.json({ ok: true, users: listAllUsers() });
+  });
+
+  app.post('/api/users/create', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (req, res) => {
+    try {
+      const result = createUserAccount({
+        username: String(req.body?.username || ''),
+        full_name: String(req.body?.full_name || ''),
+        role: String(req.body?.role || ''),
+        assigned_mf: String(req.body?.assigned_mf || 'ALL'),
+        assigned_shift: String(req.body?.assigned_shift || 'ALL'),
+        password: String(req.body?.password || ''),
+      });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json({ ...result, users: listAllUsers() });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to create user' });
+    }
+  });
+
+  app.post('/api/users/update', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (req, res) => {
+    try {
+      const result = updateUserPasswordOrStatus({
+        user_id: String(req.body?.user_id || ''),
+        new_password: req.body?.new_password !== undefined ? String(req.body.new_password) : undefined,
+        is_active: typeof req.body?.is_active === 'boolean' ? req.body.is_active : undefined,
+        full_name: req.body?.full_name !== undefined ? String(req.body.full_name) : undefined,
+        assigned_mf: req.body?.assigned_mf !== undefined ? String(req.body.assigned_mf) : undefined,
+        assigned_shift: req.body?.assigned_shift !== undefined ? String(req.body.assigned_shift) : undefined,
+        actor_user_id: req.authUser!.user_id,
+      });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json({ ...result, users: listAllUsers() });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to update user' });
+    }
+  });
+
+  // ==========================================================================
   // 0. Multi-Year / Monthly Database Period Management
-  app.get('/api/periods', (_req, res) => {
+  // ==========================================================================
+  app.get('/api/periods', requireAuth, (_req, res) => {
     try {
       const periods = listAllPeriods();
       res.json({ ok: true, default_period: DEFAULT_PERIOD_YM, periods });
@@ -156,26 +336,33 @@ async function startServer() {
     }
   });
 
-  app.post('/api/periods/create', (req, res) => {
-    try {
-      const rawPeriod = String(req.body?.period || '').trim();
-      if (!isValidPeriodYm(rawPeriod)) {
-        res.status(400).json({ ok: false, error: 'Invalid period format. Expected YYYY-MM.' });
-        return;
+  app.post(
+    '/api/periods/create',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const rawPeriod = String(req.body?.period || '').trim();
+        if (!isValidPeriodYm(rawPeriod)) {
+          res.status(400).json({ ok: false, error: 'Invalid period format. Expected YYYY-MM.' });
+          return;
+        }
+        const record = registerPeriodInRegistry(rawPeriod);
+        const periods = listAllPeriods();
+        res.json({ ok: true, period: record, periods });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to create monthly database' });
       }
-      const record = registerPeriodInRegistry(rawPeriod);
-      const periods = listAllPeriods();
-      res.json({ ok: true, period: record, periods });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Failed to create monthly database' });
     }
-  });
+  );
 
-  // 1. Unified Dashboard Payload for selected Monthly Database (?period=YYYY-MM)
-  app.get('/api/data', (req, res) => {
+  // ==========================================================================
+  // 1. Unified Role-Scoped Dashboard Payload (?period=YYYY-MM)
+  // ==========================================================================
+  app.get('/api/data', requireAuth, (req, res) => {
     try {
       const periodYm = normalizePeriodYm(req.query.period);
-      const payload = buildStrictData(periodYm);
+      const payload = buildScopedDataForUser(periodYm, req.authUser!);
       res.json(payload);
     } catch (e: any) {
       console.error('[API /api/data] Error:', e);
@@ -183,195 +370,610 @@ async function startServer() {
     }
   });
 
-  // 2. 4M Deviation & Escalation Register CRUD (Per-Month SQLite DB)
-  app.post('/api/save_4m', (req, res) => {
+  // ==========================================================================
+  // 2. 4M Deviation & Escalation Register CRUD (Role & MF Scope Enforced)
+  // ==========================================================================
+  app.post('/api/save_4m', requireAuth, (req, res) => {
     try {
+      const user = req.authUser!;
       const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const result = saveDeviationToDb(req.body || {}, periodYm);
+      const entry = { ...(req.body || {}) };
+      const targetMf = String(entry['Mini Factory'] || '').trim();
+
+      // Enforce MF ownership for MF-scoped roles
+      if (['TEAM_LEADER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+        if (!mfMatches(user.assigned_mf, targetMf)) {
+          res.status(403).json({ ok: false, error: `You can only log/edit 4M issues for ${user.assigned_mf}.` });
+          return;
+        }
+        entry['Mini Factory'] = user.assigned_mf;
+      }
+      // Enforce Shift attribution for shift-scoped roles
+      if (user.role === 'TEAM_LEADER' || user.role === 'SHIFT_SUPERVISOR') {
+        entry['Shift'] = user.assigned_shift;
+      }
+
+      const result = saveDeviationToDb(entry, periodYm, {
+        username: user.username,
+        full_name: user.full_name,
+        role: user.role,
+      });
       if (!result.ok) {
         res.status(400).json(result);
         return;
       }
-      res.json({ ...result, deviations: getDeviationsFromDb(periodYm) });
+      const payload = buildScopedDataForUser(periodYm, user);
+      res.json({ ...result, deviations: payload.deviations, payload });
     } catch (e: any) {
       res.status(500).json({ ok: false, error: e?.message || 'Error saving 4M entry' });
     }
   });
 
-  app.post('/api/delete_4m', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const entryId = String(req.body?.Entry_ID || '').trim();
-      const result = deleteDeviationFromDb(entryId, periodYm);
-      res.json({ ...result, deviations: getDeviationsFromDb(periodYm) });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Error deleting 4M entry' });
+  app.post(
+    '/api/delete_4m',
+    requireAuth,
+    requireRoles(['PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const entryId = String(req.body?.Entry_ID || '').trim();
+        if (['PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+          const allDevs = getDeviationsFromDb(periodYm);
+          const found = allDevs.find((d) => d['Entry_ID'] === entryId);
+          if (found && !mfMatches(user.assigned_mf, found['Mini Factory'])) {
+            res.status(403).json({ ok: false, error: `You can only delete 4M entries for ${user.assigned_mf}.` });
+            return;
+          }
+        }
+        const result = deleteDeviationFromDb(entryId, periodYm);
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ...result, deviations: payload.deviations, payload });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error deleting 4M entry' });
+      }
     }
-  });
+  );
 
-  // 3. Dashboard Callout Notes CRUD (Per-Month SQLite DB)
-  app.post('/api/save_callout', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const result = saveCalloutToDb(req.body || {}, periodYm);
-      res.json(result);
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Error saving callout' });
+  // ==========================================================================
+  // 2B. 6-Stage Escalation & Approval Workflow Action API
+  //     TL -> Shift Supervisor -> Production Coordinator -> MF Manager -> Plant Head -> Operation Head
+  // ==========================================================================
+  app.post(
+    '/api/workflow/action',
+    requireAuth,
+    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const itemType = String(req.body?.item_type || '').trim().toUpperCase();
+        if (itemType !== 'SHIFT_ACTUAL' && itemType !== 'DEVIATION_4M') {
+          res.status(400).json({ ok: false, error: 'item_type must be SHIFT_ACTUAL or DEVIATION_4M.' });
+          return;
+        }
+        const result = applyWorkflowTransition(
+          {
+            item_type: itemType,
+            item_key: String(req.body?.item_key || ''),
+            action: String(req.body?.action || ''),
+            remark: req.body?.remark ? String(req.body.remark) : '',
+            mf_4m_update: req.body?.mf_4m_update && typeof req.body.mf_4m_update === 'object' ? req.body.mf_4m_update : undefined,
+          },
+          {
+            username: user.username,
+            full_name: user.full_name,
+            role: user.role,
+            assigned_mf: user.assigned_mf,
+            assigned_shift: user.assigned_shift,
+          },
+          periodYm
+        );
+        if (!result.ok) {
+          res.status(400).json(result);
+          return;
+        }
+        // Return lightweight scoped workflow slices immediately so actions stay fast and reliable
+        const allActuals = getShiftActualsFromDb(periodYm);
+        const allDevs = getDeviationsFromDb(periodYm);
+        const allAudit = getWorkflowAuditLogFromDb(periodYm);
+        const scopedActuals = allActuals.filter((a: any) => mfMatches(user.assigned_mf, a.mf) && shiftMatches(user.assigned_shift, a.shift));
+        const scopedDevs = allDevs.filter(
+          (d: any) => mfMatches(user.assigned_mf, d['Mini Factory']) && (!d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift))
+        );
+        const scopedAudit = allAudit.filter(
+          (l: any) => mfMatches(user.assigned_mf, l.mf) && (!l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift))
+        );
+        res.json({
+          ...result,
+          team_leader_actuals: scopedActuals,
+          deviations: scopedDevs,
+          workflow_audit_log: scopedAudit,
+        });
+      } catch (e: any) {
+        console.error('[API /api/workflow/action] Error:', e);
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to apply workflow action' });
+      }
     }
-  });
+  );
 
-  app.post('/api/delete_callout', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const id = String(req.body?.id || '').trim();
-      const result = deleteCalloutFromDb(id, periodYm);
-      res.json(result);
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Error deleting callout' });
+  app.post(
+    '/api/workflow/bulk-action',
+    requireAuth,
+    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+        const action = String(req.body?.action || '').trim().toUpperCase();
+        const remark = req.body?.remark ? String(req.body.remark) : '';
+        if (!rawItems.length || rawItems.length > 500) {
+          res.status(400).json({ ok: false, error: 'Select between 1 and 500 items for bulk verification.' });
+          return;
+        }
+        const items: Array<{ item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M'; item_key: string }> = [];
+        for (const it of rawItems) {
+          const t = String(it?.item_type || '').trim().toUpperCase();
+          const k = String(it?.item_key || '').trim();
+          if ((t === 'SHIFT_ACTUAL' || t === 'DEVIATION_4M') && k) {
+            items.push({ item_type: t, item_key: k });
+          }
+        }
+        if (!items.length) {
+          res.status(400).json({ ok: false, error: 'No valid items provided.' });
+          return;
+        }
+
+        const result = applyBulkWorkflowTransitions(
+          items,
+          action,
+          remark,
+          {
+            username: user.username,
+            full_name: user.full_name,
+            role: user.role,
+            assigned_mf: user.assigned_mf,
+            assigned_shift: user.assigned_shift,
+          },
+          periodYm
+        );
+        if (!result.ok) {
+          res.status(400).json({ ...result, ok: false, error: result.errors[0] || 'Bulk action failed.' });
+          return;
+        }
+
+        const allActuals = getShiftActualsFromDb(periodYm);
+        const allDevs = getDeviationsFromDb(periodYm);
+        const allAudit = getWorkflowAuditLogFromDb(periodYm);
+        const scopedActuals = allActuals.filter((a: any) => mfMatches(user.assigned_mf, a.mf) && shiftMatches(user.assigned_shift, a.shift));
+        const scopedDevs = allDevs.filter(
+          (d: any) => mfMatches(user.assigned_mf, d['Mini Factory']) && (!d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift))
+        );
+        const scopedAudit = allAudit.filter(
+          (l: any) => mfMatches(user.assigned_mf, l.mf) && (!l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift))
+        );
+        res.json({
+          ...result,
+          team_leader_actuals: scopedActuals,
+          deviations: scopedDevs,
+          workflow_audit_log: scopedAudit,
+        });
+      } catch (e: any) {
+        console.error('[API /api/workflow/bulk-action] Error:', e);
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to apply bulk workflow action' });
+      }
     }
-  });
+  );
 
-  // 4. Manpower Chronic Absenteeism HR / Supervisor Action CRUD (Per-Month SQLite DB)
-  app.post('/api/save_manpower_action', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const result = saveManpowerActionToDb(req.body || {}, periodYm);
-      res.json(result);
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Error saving manpower action' });
+  // ==========================================================================
+  // 3. Dashboard Callout Notes CRUD
+  // ==========================================================================
+  app.post(
+    '/api/save_callout',
+    requireAuth,
+    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const result = saveCalloutToDb(req.body || {}, periodYm);
+        res.json(result);
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error saving callout' });
+      }
     }
-  });
+  );
 
-  // 5. Compute & Store CRM Weekly Rollover Output directly in SQLite DB (NO XLSX download)
-  app.post('/api/crm/run_rollover', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const refDate = req.body?.ref_date ? String(req.body.ref_date).trim() : undefined;
-      const resRollover = computeAndStoreCrmRollover(periodYm, refDate);
-      const payload = buildStrictData(periodYm);
-      res.json({ ok: true, stored_in_db: true, rollover: resRollover, payload });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Failed to store CRM rollover in database' });
+  app.post(
+    '/api/delete_callout',
+    requireAuth,
+    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const id = String(req.body?.id || '').trim();
+        const result = deleteCalloutFromDb(id, periodYm);
+        res.json(result);
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error deleting callout' });
+      }
     }
-  });
+  );
 
-  // 6. Per-Month Input Folder Management & Strict Filename-Filtered Upload API
-  app.get('/api/input_files', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.query.period);
-      const status = buildInputFilesStatus(periodYm);
-      res.json(status);
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Failed to list Input folder' });
+  // ==========================================================================
+  // 4. Manpower Chronic Absenteeism HR / Supervisor Action CRUD
+  // ==========================================================================
+  app.post(
+    '/api/save_manpower_action',
+    requireAuth,
+    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const result = saveManpowerActionToDb(req.body || {}, periodYm);
+        res.json(result);
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error saving manpower action' });
+      }
     }
-  });
+  );
 
-  app.post('/api/upload_input_files', (req, res) => {
-    uploadMemory.array('files', 250)(req, res, (mulErr: any) => {
-      if (mulErr) {
-        res.status(400).json({
+  // ==========================================================================
+  // 5. Compute & Store CRM Weekly Rollover Output directly in SQLite DB
+  // ==========================================================================
+  app.post(
+    '/api/crm/run_rollover',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const refDate = req.body?.ref_date ? String(req.body.ref_date).trim() : undefined;
+        const resRollover = computeAndStoreCrmRollover(periodYm, refDate);
+        const payload = buildScopedDataForUser(periodYm, req.authUser!);
+        res.json({ ok: true, stored_in_db: true, rollover: resRollover, payload });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to store CRM rollover in database' });
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 5B. Production Planner APIs (Production Coordinator / MF Mgr / Plant / Op Head)
+  // ==========================================================================
+  app.post(
+    '/api/planner/save',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+        if (!rows.length || rows.length > 2000) {
+          res.status(400).json({ ok: false, error: 'Provide between 1 and 2000 valid plan rows.' });
+          return;
+        }
+        if (['PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+          const unauthorized = rows.find((r: any) => !mfMatches(user.assigned_mf, String(r.mf || '')));
+          if (unauthorized) {
+            res.status(403).json({ ok: false, error: `You can only update production plan rows for ${user.assigned_mf}.` });
+            return;
+          }
+        }
+        const saveRes = saveDailyPlanEntriesToDb(rows, periodYm, 'MANUAL');
+        syncMergedProductionPlanToExcel(periodYm);
+        computeAndStoreCrmRollover(periodYm);
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ok: true, saved_count: saveRes.saved_count, payload });
+      } catch (e: any) {
+        console.error('[API /api/planner/save] Error:', e);
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to save production plan entries' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/planner/delete',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const date = String(req.body?.date || '').trim();
+        const mf = String(req.body?.mf || '').trim();
+        const part = String(req.body?.part || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !mf || !part) {
+          res.status(400).json({ ok: false, error: 'Valid date (YYYY-MM-DD), mf, and part are required.' });
+          return;
+        }
+        if (['PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role) && !mfMatches(user.assigned_mf, mf)) {
+          res.status(403).json({ ok: false, error: `You can only delete plan rows for ${user.assigned_mf}.` });
+          return;
+        }
+        const existingMerged = loadMergedProductionPlanRows(periodYm);
+        deleteDailyPlanEntryFromDb(date, mf, part, periodYm);
+        const remaining = existingMerged.filter(
+          (r) => !(r.date === date && r.mf.toLowerCase() === mf.toLowerCase() && r.part.toLowerCase() === part.toLowerCase())
+        );
+        exportMergedPlanRowsToWorkbook(remaining, periodYm);
+        computeAndStoreCrmRollover(periodYm);
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ok: true, payload });
+      } catch (e: any) {
+        console.error('[API /api/planner/delete] Error:', e);
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to delete production plan row' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/planner/upload',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      uploadMemory.single('file')(req, res, (mulErr: any) => {
+        if (mulErr) {
+          res.status(400).json({ ok: false, error: mulErr?.message || 'File upload error' });
+          return;
+        }
+        try {
+          const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+          registerPeriodInRegistry(periodYm);
+          const file = req.file as Express.Multer.File | undefined;
+          if (!file || !file.buffer || file.buffer.length === 0) {
+            res.status(400).json({ ok: false, error: 'Please select a valid Production Plan Excel file (.xlsx).' });
+            return;
+          }
+          const ext = path.extname(file.originalname || '').toLowerCase();
+          if (!['.xlsx', '.xls', '.xlsm'].includes(ext)) {
+            res.status(400).json({ ok: false, error: 'Only Excel workbooks (.xlsx, .xls, .xlsm) are supported for Production Plan upload.' });
+            return;
+          }
+          const { periodDir } = getPeriodPaths(periodYm);
+          const resolvedDest = path.resolve(periodDir, 'Production Plan.xlsx');
+          if (!resolvedDest.startsWith(periodDir + path.sep)) {
+            res.status(403).json({ ok: false, error: 'Invalid destination path.' });
+            return;
+          }
+          if (!fs.existsSync(periodDir)) fs.mkdirSync(periodDir, { recursive: true });
+          fs.writeFileSync(resolvedDest, file.buffer);
+
+          const imported = importUploadedProductionPlanToDb(periodYm);
+          computeAndStoreCrmRollover(periodYm);
+          const payload = buildScopedDataForUser(periodYm, req.authUser!);
+          res.json({
+            ok: true,
+            file_name: file.originalname,
+            imported_count: imported.imported_count,
+            payload,
+          });
+        } catch (e: any) {
+          console.error('[API /api/planner/upload] Error:', e);
+          res.status(500).json({ ok: false, error: e?.message || 'Failed to import uploaded Production Plan workbook' });
+        }
+      });
+    }
+  );
+
+  // ==========================================================================
+  // 5C. Team Leader Shift Production Entry API (Strict MF & Shift Ownership)
+  // ==========================================================================
+  app.post('/api/team_leader/save', requireAuth, (req, res) => {
+    try {
+      const user = req.authUser!;
+      if (user.role === 'SHIFT_SUPERVISOR') {
+        res.status(403).json({
           ok: false,
-          error: mulErr?.message || 'File upload limit or format error',
+          error: 'Shift Supervisor has verify-only access and cannot add or edit shift production entries.',
         });
         return;
       }
-      try {
-        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-        registerPeriodInRegistry(periodYm);
-        const { periodDir } = getPeriodPaths(periodYm);
 
-        let relPaths: string[] = [];
-        try {
-          if (req.body?.relPaths) {
-            const parsed = JSON.parse(String(req.body.relPaths));
-            if (Array.isArray(parsed)) relPaths = parsed.map((p) => String(p || ''));
-          }
-        } catch {
-          relPaths = [];
-        }
+      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+      const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+      if (!entries.length || entries.length > 2000) {
+        res.status(400).json({ ok: false, error: 'Provide between 1 and 2000 shift production entries.' });
+        return;
+      }
 
-        const uploadedFiles = (req.files as Express.Multer.File[]) || [];
-        const matchedSaved: Array<{ original: string; savedAs: string; category: string }> = [];
-        const skippedFiles: Array<{ original: string; reason: string }> = [];
-
-        uploadedFiles.forEach((file, idx) => {
-          const relPath = relPaths[idx] || file.originalname || '';
-          const match = matchRequiredInputFile(file.originalname, relPath);
-          if (!match.matched) {
-            skippedFiles.push({
-              original: path.basename(file.originalname || relPath),
-              reason: match.reason || 'Filename does not match requirement',
+      // Enforce dedicated MF + session Shift ownership
+      for (const e of entries) {
+        if (user.role === 'TEAM_LEADER') {
+          if (!mfMatches(user.assigned_mf, String(e.mf || '')) || !shiftMatches(user.assigned_shift, String(e.shift || ''))) {
+            res.status(403).json({
+              ok: false,
+              error: `Team Leader can only submit entries for ${user.assigned_mf} — Shift ${user.assigned_shift}.`,
             });
             return;
           }
-
-          const resolvedDest = path.resolve(periodDir, match.relDest);
-          // Strict path confinement check
-          if (!resolvedDest.startsWith(periodDir + path.sep)) {
-            skippedFiles.push({ original: file.originalname, reason: 'Invalid destination path' });
+          e.mf = user.assigned_mf;
+          e.shift = user.assigned_shift;
+          e.team_leader = user.full_name;
+        } else if (user.role === 'PRODUCTION_COORDINATOR' || user.role === 'MF_MANAGER') {
+          if (!mfMatches(user.assigned_mf, String(e.mf || ''))) {
+            res.status(403).json({
+              ok: false,
+              error: `You can only update entries for ${user.assigned_mf}.`,
+            });
             return;
           }
-
-          const destDir = path.dirname(resolvedDest);
-          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
-          fs.writeFileSync(resolvedDest, file.buffer);
-
-          matchedSaved.push({
-            original: file.originalname,
-            savedAs: match.relDest,
-            category: match.category,
-          });
-        });
-
-        // If Executive_4M_Deviation_Log.xlsx was uploaded, sync into DB
-        if (matchedSaved.some((m) => m.savedAs.toLowerCase().includes('executive_4m_deviation_log'))) {
-          syncDeviationsFromExcelToDb(periodYm);
         }
-
-        // Recompute & store CRM Rollover in SQLite DB and rebuild payload
-        computeAndStoreCrmRollover(periodYm);
-        const payload = buildStrictData(periodYm);
-        const folderStatus = buildInputFilesStatus(periodYm);
-
-        res.json({
-          ok: true,
-          period_ym: periodYm,
-          uploaded_count: matchedSaved.length,
-          skipped_count: skippedFiles.length,
-          uploaded: matchedSaved,
-          skipped: skippedFiles,
-          folder_status: folderStatus,
-          payload,
-        });
-      } catch (e: any) {
-        console.error('[API /api/upload_input_files] Error:', e);
-        res.status(500).json({ ok: false, error: e?.message || 'Failed to process uploaded input files' });
       }
-    });
+
+      const saveRes = saveShiftActualsToDb(entries, periodYm, {
+        username: user.username,
+        full_name: user.full_name,
+        role: user.role,
+      });
+
+      if (saveRes.saved_count === 0 && saveRes.skipped_past_day > 0) {
+        res.status(400).json({
+          ok: false,
+          error: `Entries can only be added or edited for today (${saveRes.server_today}). Past or future day entries are locked.`,
+          skipped_past_day: saveRes.skipped_past_day,
+          server_today: saveRes.server_today,
+        });
+        return;
+      }
+
+      const payload = buildScopedDataForUser(periodYm, user);
+      res.json({
+        ok: true,
+        saved_count: saveRes.saved_count,
+        skipped_locked: saveRes.skipped_locked,
+        skipped_past_day: saveRes.skipped_past_day,
+        server_today: saveRes.server_today,
+        team_leader_actuals: user.role === 'TEAM_LEADER' ? payload.team_leader_actuals : getShiftActualsFromDb(periodYm),
+        payload,
+      });
+    } catch (e: any) {
+      console.error('[API /api/team_leader/save] Error:', e);
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to save Team Leader shift production entries' });
+    }
   });
 
-  app.get('/api/download_input_file', (req, res) => {
-    try {
-      const periodYm = normalizePeriodYm(req.query.period);
-      const { periodDir } = getPeriodPaths(periodYm);
-      const rel = String(req.query.path || req.query.name || '').trim();
-      if (!rel) {
-        res.status(400).send('Missing path query');
-        return;
+  // ==========================================================================
+  // 6. Per-Month Input Folder Management & Strict Filename-Filtered Upload API
+  // ==========================================================================
+  app.get(
+    '/api/input_files',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.query.period);
+        const status = buildInputFilesStatus(periodYm);
+        res.json(status);
+      } catch (e: any) {
+        res.status(500).json({ error: e?.message || 'Failed to list Input folder' });
       }
-      const resolvedPath = path.resolve(periodDir, rel);
-      if (!resolvedPath.startsWith(periodDir + path.sep)) {
-        res.status(403).send('Access denied');
-        return;
-      }
-      if (!fs.existsSync(resolvedPath)) {
-        res.status(404).send('File not found');
-        return;
-      }
-      res.download(resolvedPath, path.basename(resolvedPath));
-    } catch (e: any) {
-      res.status(500).send(e?.message || 'Error downloading file');
     }
+  );
+
+  app.post(
+    '/api/upload_input_files',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      uploadMemory.array('files', 250)(req, res, (mulErr: any) => {
+        if (mulErr) {
+          res.status(400).json({
+            ok: false,
+            error: mulErr?.message || 'File upload limit or format error',
+          });
+          return;
+        }
+        try {
+          const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+          registerPeriodInRegistry(periodYm);
+          const { periodDir } = getPeriodPaths(periodYm);
+
+          let relPaths: string[] = [];
+          try {
+            if (req.body?.relPaths) {
+              const parsed = JSON.parse(String(req.body.relPaths));
+              if (Array.isArray(parsed)) relPaths = parsed.map((p) => String(p || ''));
+            }
+          } catch {
+            relPaths = [];
+          }
+
+          const uploadedFiles = (req.files as Express.Multer.File[]) || [];
+          const matchedSaved: Array<{ original: string; savedAs: string; category: string }> = [];
+          const skippedFiles: Array<{ original: string; reason: string }> = [];
+
+          uploadedFiles.forEach((file, idx) => {
+            const relPath = relPaths[idx] || file.originalname || '';
+            const match = matchRequiredInputFile(file.originalname, relPath);
+            if (!match.matched) {
+              skippedFiles.push({
+                original: path.basename(file.originalname || relPath),
+                reason: match.reason || 'Filename does not match requirement',
+              });
+              return;
+            }
+
+            const resolvedDest = path.resolve(periodDir, match.relDest);
+            if (!resolvedDest.startsWith(periodDir + path.sep)) {
+              skippedFiles.push({ original: file.originalname, reason: 'Invalid destination path' });
+              return;
+            }
+
+            const destDir = path.dirname(resolvedDest);
+            if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+            fs.writeFileSync(resolvedDest, file.buffer);
+
+            matchedSaved.push({
+              original: file.originalname,
+              savedAs: match.relDest,
+              category: match.category,
+            });
+          });
+
+          if (matchedSaved.some((m) => m.savedAs.toLowerCase().includes('executive_4m_deviation_log'))) {
+            syncDeviationsFromExcelToDb(periodYm);
+          }
+
+          if (matchedSaved.some((m) => m.savedAs.toLowerCase().includes('production plan'))) {
+            importUploadedProductionPlanToDb(periodYm);
+          }
+
+          computeAndStoreCrmRollover(periodYm);
+          const payload = buildScopedDataForUser(periodYm, req.authUser!);
+          const folderStatus = buildInputFilesStatus(periodYm);
+
+          res.json({
+            ok: true,
+            period_ym: periodYm,
+            uploaded_count: matchedSaved.length,
+            skipped_count: skippedFiles.length,
+            uploaded: matchedSaved,
+            skipped: skippedFiles,
+            folder_status: folderStatus,
+            payload,
+          });
+        } catch (e: any) {
+          console.error('[API /api/upload_input_files] Error:', e);
+          res.status(500).json({ ok: false, error: e?.message || 'Failed to process uploaded input files' });
+        }
+      });
+    }
+  );
+
+  app.get(
+    '/api/download_input_file',
+    requireAuth,
+    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    (req, res) => {
+      try {
+        const periodYm = normalizePeriodYm(req.query.period);
+        const { periodDir } = getPeriodPaths(periodYm);
+        const rel = String(req.query.path || req.query.name || '').trim();
+        if (!rel) {
+          res.status(400).send('Missing path query');
+          return;
+        }
+        const resolvedPath = path.resolve(periodDir, rel);
+        if (!resolvedPath.startsWith(periodDir + path.sep)) {
+          res.status(403).send('Access denied');
+          return;
+        }
+        if (!fs.existsSync(resolvedPath)) {
+          res.status(404).send('File not found');
+          return;
+        }
+        res.download(resolvedPath, path.basename(resolvedPath));
+      } catch (e: any) {
+        res.status(500).send(e?.message || 'Error downloading file');
+      }
+    }
+  );
+
+  // Guard: never let unmatched /api/* routes fall through to Vite SPA HTML 200
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API route not found' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -390,7 +992,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[SERVER] Executive Production Summary II & RMPM running on http://localhost:${PORT}`);
-    console.log(`[DATABASE] Multi-month SQLite Period Store active (default: ${DEFAULT_PERIOD_YM})`);
+    console.log(`[DATABASE] Multi-month SQLite Period Store + Role-Based Workflow active (default: ${DEFAULT_PERIOD_YM})`);
   });
 }
 

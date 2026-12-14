@@ -15,12 +15,133 @@ export async function bootDashboardEngine() {
   let MANPOWER_ACTIONS: Record<string, { hr_status: string; supervisor_action: string }> = {};
   const CAL_MAP: Record<string, any> = {};
 
+  // Strictly in-memory session state (never persisted to localStorage / sessionStorage)
+  let AUTH_TOKEN = "";
+  let CURRENT_USER: any = null;
+  let USERS_LIST: any[] = [];
+  let WF_SHIFT_ROWS: any[] = [];
+  let WF_4M_ROWS: any[] = [];
+  let WF_FILTER_MODE: "MINE" | "ALL" = "MINE";
+  let WF_DATE_MODE: "ALL" | "TODAY" = "ALL";
+  let TL_HISTORY_MODE: "ALL" | "TODAY" = "ALL";
+  let TL_RECON_MODE: "ALL" | "DAY" = "ALL";
+  let LOGIN_DROPDOWN_USERS: any[] = [];
+
+  const ROLE_ALLOWED_TABS: Record<string, string[]> = {
+    TEAM_LEADER: ["team-leader"],
+    SHIFT_SUPERVISOR: ["workflow"],
+    PRODUCTION_PLANNER: ["planner", "crm"],
+    PRODUCTION_COORDINATOR: ["workflow", "parts", "planner"],
+    MF_MANAGER: ["workflow", "4m", "parts", "manpower", "daily-exec"],
+    PLANT_HEAD: ["daily-exec", "exec2", "parts", "4m", "rmpm", "crm", "manpower", "missing-price", "planner", "team-leader", "workflow", "users"],
+    OPERATION_HEAD: ["daily-exec", "exec2", "parts", "4m", "rmpm", "crm", "manpower", "missing-price", "planner", "team-leader", "workflow", "users"],
+  };
+
+  const TAB_BASE_LABELS: Record<string, string> = {
+    "daily-exec": "Daily Executive Update",
+    "exec2": "Executive Summary II",
+    "parts": "Product Plan vs Actual",
+    "4m": "4M & Escalation Register",
+    "rmpm": "RMPM Monitoring",
+    "crm": "CRM Weekly Rollover",
+    "manpower": "Manpower & Absenteeism",
+    "missing-price": "Missing Price Exception",
+    "planner": "Production Planner",
+    "team-leader": "Shift Production Entry",
+    "workflow": "Approval & Escalation Hub",
+    "users": "Users & Roles",
+  };
+
+  function getTabLabelForRole(tabId: string, role?: string): string {
+    if (role === "SHIFT_SUPERVISOR") {
+      if (tabId === "workflow") return "Shift Verification Queue";
+      if (tabId === "team-leader") return "Shift Entry Monitor";
+    } else if (role === "PRODUCTION_COORDINATOR") {
+      if (tabId === "workflow") return "Deviation Accept / Reject";
+    } else if (role === "MF_MANAGER") {
+      if (tabId === "workflow") return "MF Escalation & Approval";
+    }
+    return TAB_BASE_LABELS[tabId] || tabId;
+  }
+
+  function getAllowedTabsForUser(user: any): string[] {
+    if (!user || !user.role) return [];
+    return ROLE_ALLOWED_TABS[user.role] || ["team-leader"];
+  }
+
+  function showAuthOverlay(msg = "", isErr = false) {
+    const ov = document.getElementById("auth-overlay");
+    if (ov) ov.classList.remove("hidden");
+    const errEl = document.getElementById("auth-err-banner");
+    if (errEl) {
+      if (!msg) {
+        errEl.className = "role-status-banner";
+        errEl.textContent = "";
+      } else {
+        errEl.className = `role-status-banner ${isErr ? "err" : "info"}`;
+        errEl.textContent = msg;
+      }
+    }
+  }
+
+  function hideAuthOverlay() {
+    const ov = document.getElementById("auth-overlay");
+    if (ov) ov.classList.add("hidden");
+  }
+
+  async function apiFetch(url: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers || {});
+    if (AUTH_TOKEN) {
+      headers.set("Authorization", `Bearer ${AUTH_TOKEN}`);
+    }
+    const res = await fetch(url, { ...init, headers });
+    if (res.status === 401 && !url.startsWith("/api/auth/")) {
+      AUTH_TOKEN = "";
+      CURRENT_USER = null;
+      showAuthOverlay("Your session expired. Please sign in again.", true);
+      await initAuthGate(false);
+    }
+    return res;
+  }
+
+  function wfStatusMeta(status: string): { label: string; cls: string } {
+    const s = String(status || "").toUpperCase();
+    switch (s) {
+      case "PENDING_SUPERVISOR":
+        return { label: "2. Pending Shift Supervisor", cls: "wf-pending-sup" };
+      case "RETURNED_TO_TL":
+        return { label: "↩ Returned to Team Leader", cls: "wf-returned" };
+      case "PENDING_COORDINATOR":
+        return { label: "3. Pending Prod. Coordinator", cls: "wf-pending-coord" };
+      case "REJECTED_BY_COORDINATOR":
+        return { label: "✕ Rejected by Coordinator", cls: "wf-rejected" };
+      case "PENDING_MF_MANAGER":
+        return { label: "4. Pending MF Manager", cls: "wf-pending-mfm" };
+      case "PENDING_PLANT_HEAD":
+        return { label: "5. Pending Plant Head", cls: "wf-pending-ph" };
+      case "PENDING_OPERATION_HEAD":
+        return { label: "6. Pending Operation Head", cls: "wf-pending-oh" };
+      case "APPROVED_OPERATION_HEAD":
+        return { label: "✔ Approved (Closed)", cls: "wf-approved" };
+      default:
+        return { label: "Draft / Not Submitted", cls: "wf-pending-sup" };
+    }
+  }
+
+  function wfStatusBadgeHtml(status: string): string {
+    const m = wfStatusMeta(status);
+    return `<span class="wf-badge ${m.cls}">${escHtml(m.label)}</span>`;
+  }
+
   const STATE: any = {
     periodYm: "2026-12",
     periods: [] as any[],
     activeTab: "daily-exec",
     rmpmSubtab: "crit",
     selectedDate: "",
+    startDate: "",
+    endDate: "",
+    rangePreset: "MTD",
     mf: "ALL",
     line: "ALL",
     targetSrc: "SHEET",
@@ -43,6 +164,13 @@ export async function bootDashboardEngine() {
     mpGraphVisible: true,
     mpYear: "",
     mpMonth: "",
+    plannerDate: "",
+    plannerMf: "ALL",
+    tlDate: "",
+    tlMf: "ALL",
+    tlShift: "A",
+    tlName: "",
+    partsTopN: "ALL",
     partsCols: {
       add4m: true,
       mf: true,
@@ -52,6 +180,7 @@ export async function bootDashboardEngine() {
       tot_month_plan_q: true,
       day_plan_q: true,
       day_act_q: true,
+      delta_day_q: true,
       cumm_plan_q: true,
       prorata_q: true,
       cumm_act_q: true,
@@ -202,10 +331,105 @@ export async function bootDashboardEngine() {
     setTimeout(() => drawProductionComboChart(), 40);
   }
 
+  function getCalendarBounds() {
+    const calList = DATA?.meta?.calendar || [];
+    const minDate = calList.length ? String(calList[0].date || "") : "";
+    const maxDate = calList.length ? String(calList[calList.length - 1].date || "") : "";
+    const defaultEndDate = String(DATA?.meta?.default_ref_date || maxDate || "");
+    return { calList, minDate, maxDate, defaultEndDate };
+  }
+
+  function getActiveDateWindow() {
+    const { calList, minDate, maxDate, defaultEndDate } = getCalendarBounds();
+    let endDate = String(STATE.endDate || STATE.selectedDate || defaultEndDate || "");
+    let startDate = String(STATE.startDate || minDate || endDate || "");
+
+    if (startDate && endDate && startDate > endDate) {
+      const tmp = startDate;
+      startDate = endDate;
+      endDate = tmp;
+    }
+
+    const startDisplay = CAL_MAP[startDate]?.display || startDate || "--";
+    const endDisplay = CAL_MAP[endDate]?.display || endDate || "--";
+    const isCustomRange = Boolean(
+      (minDate && startDate && startDate > minDate) ||
+      (STATE.rangePreset && STATE.rangePreset !== "MTD")
+    );
+    const rangeLabel = startDate && endDate && startDate !== endDate
+      ? `${startDisplay} → ${endDisplay}`
+      : endDisplay;
+
+    let workDaysInWindow = 0;
+    if (calList.length && startDate && endDate) {
+      calList.forEach((c: any) => {
+        if (c.date >= startDate && c.date <= endDate && Number(c.is_working || 0)) {
+          workDaysInWindow++;
+        }
+      });
+    }
+
+    return {
+      minDate,
+      maxDate,
+      defaultEndDate,
+      startDate,
+      endDate,
+      startDisplay,
+      endDisplay,
+      isCustomRange,
+      rangeLabel,
+      workDaysInWindow,
+    };
+  }
+
+  function syncDateRangeUI() {
+    const win = getActiveDateWindow();
+    const inpStart = document.getElementById("inp-range-start") as HTMLInputElement | null;
+    const inpEnd = document.getElementById("inp-range-end") as HTMLInputElement | null;
+    const selTop = document.getElementById("sel-top-date") as HTMLSelectElement | null;
+    const badge = document.getElementById("lbl-date-range-span");
+
+    if (inpStart) {
+      if (win.minDate) inpStart.min = win.minDate;
+      if (win.maxDate) inpStart.max = win.maxDate;
+      if (win.startDate) inpStart.value = win.startDate;
+    }
+    if (inpEnd) {
+      if (win.minDate) inpEnd.min = win.minDate;
+      if (win.maxDate) inpEnd.max = win.maxDate;
+      if (win.endDate) inpEnd.value = win.endDate;
+    }
+    if (selTop && win.endDate && CAL_MAP[win.endDate]) {
+      selTop.value = win.endDate;
+    }
+
+    const presetMap: Record<string, string> = {
+      MTD: "btn-range-mtd",
+      "7D": "btn-range-7d",
+      DAY: "btn-range-day",
+      FULL: "btn-range-full",
+    };
+    Object.entries(presetMap).forEach(([key, id]) => {
+      document.getElementById(id)?.classList.toggle("active", STATE.rangePreset === key);
+    });
+
+    if (badge) {
+      const wdSuffix = win.workDaysInWindow > 0 ? ` • ${win.workDaysInWindow}w` : "";
+      badge.textContent = `${win.rangeLabel}${wdSuffix}`;
+      badge.title = `Active Analytics Window: ${win.startDisplay} to ${win.endDisplay} (${win.workDaysInWindow} working day${win.workDaysInWindow === 1 ? "" : "s"})`;
+      badge.classList.toggle("custom-active", Boolean(win.isCustomRange));
+    }
+  }
+
   function computeMetricsForSelectedDate() {
     if (!DATA || !DATA.meta) {
       return {
         selDate: "",
+        startDate: "",
+        endDate: "",
+        isCustomRange: false,
+        rangeLabel: "--",
         displayDate: "--",
         totWorkDays: 25,
         elapsedWorkDays: 1,
@@ -214,26 +438,34 @@ export async function bootDashboardEngine() {
         parts: [],
       };
     }
-    const selDate = STATE.selectedDate;
+    const win = getActiveDateWindow();
+    const selDate = win.endDate || STATE.selectedDate;
+    const startDate = win.startDate;
+    const endDate = win.endDate || selDate;
     const totWorkDays = Math.max(1, Number(DATA.meta.total_working_days || 25));
     const calEntry = CAL_MAP[selDate];
 
-    let elapsedWorkDays = totWorkDays;
+    let elapsedUpToEnd = totWorkDays;
     let isSelWorking = 1;
     let displayDate = selDate || "Current Period";
     if (calEntry) {
-      elapsedWorkDays = Math.max(1, Number(calEntry.cum_work_days || 1));
+      elapsedUpToEnd = Math.max(1, Number(calEntry.cum_work_days || 1));
       isSelWorking = Number(calEntry.is_working || 0);
       displayDate = calEntry.display || selDate;
     } else if (selDate) {
       const dt = new Date(selDate);
       if (!isNaN(dt.getTime())) {
-        elapsedWorkDays = Math.max(1, Math.min(totWorkDays, dt.getDate()));
+        elapsedUpToEnd = Math.max(1, Math.min(totWorkDays, dt.getDate()));
       }
     }
 
-    const remainingWorkDays = Math.max(0, totWorkDays - elapsedWorkDays);
-    const prorataFactor = elapsedWorkDays / totWorkDays;
+    const elapsedWorkDays = win.workDaysInWindow > 0
+      ? win.workDaysInWindow
+      : (win.isCustomRange ? 1 : elapsedUpToEnd);
+    const remainingWorkDays = Math.max(0, totWorkDays - elapsedUpToEnd);
+    const prorataFactor = (win.isCustomRange && win.workDaysInWindow === 0)
+      ? 0
+      : (elapsedWorkDays / totWorkDays);
 
     const daySchedPlanByPart: Record<string, number> = {};
     const dayActByPart: Record<string, number> = {};
@@ -247,12 +479,13 @@ export async function bootDashboardEngine() {
     };
 
     (DATA.daily_events || []).forEach((ev: any) => {
-      if (selDate && ev.date > selDate) return;
+      if (startDate && ev.date < startDate) return;
+      if (endDate && ev.date > endDate) return;
       const pVal = getEvPlan(ev);
       cummSchedPlanByPart[ev.part] = (cummSchedPlanByPart[ev.part] || 0) + pVal;
       cummActByPart[ev.part] = (cummActByPart[ev.part] || 0) + ev.act_q;
 
-      if (ev.date === selDate) {
+      if (ev.date === endDate) {
         daySchedPlanByPart[ev.part] = (daySchedPlanByPart[ev.part] || 0) + pVal;
         dayActByPart[ev.part] = (dayActByPart[ev.part] || 0) + ev.act_q;
       }
@@ -289,7 +522,7 @@ export async function bootDashboardEngine() {
 
       const achCummPct = refCummQ > 0 ? (cummActQ / refCummQ * 100) : (cummActQ > 0 ? 100 : 0);
 
-      const curRateQ = cummActQ / elapsedWorkDays;
+      const curRateQ = cummActQ / Math.max(1, elapsedWorkDays);
       const curRateV = curRateQ * uPrice;
       const pendingQ = Math.max(0, p.tot_month_plan_q - cummActQ);
       const askRateQ = remainingWorkDays > 0 ? (pendingQ / remainingWorkDays) : pendingQ;
@@ -323,6 +556,10 @@ export async function bootDashboardEngine() {
 
     return {
       selDate,
+      startDate,
+      endDate,
+      isCustomRange: win.isCustomRange,
+      rangeLabel: win.rangeLabel,
       displayDate,
       totWorkDays,
       elapsedWorkDays,
@@ -744,7 +981,12 @@ export async function bootDashboardEngine() {
 
     STATE.popoutCtx = { type: "TABLE", tableId, title };
     const titleEl = document.getElementById("popout-win-title");
-    if (titleEl) titleEl.textContent = `${title} — As of ${CAL_MAP[STATE.selectedDate]?.display || STATE.selectedDate}`;
+    const win = getActiveDateWindow();
+    if (titleEl) {
+      titleEl.textContent = win.isCustomRange
+        ? `${title} — Range: ${win.rangeLabel}`
+        : `${title} — As of ${CAL_MAP[STATE.selectedDate]?.display || STATE.selectedDate}`;
+    }
     const searchEl = document.getElementById("inp-popout-search") as HTMLInputElement | null;
     if (searchEl) searchEl.value = "";
 
@@ -1103,6 +1345,28 @@ export async function bootDashboardEngine() {
       s.col = col;
       s.dir = "asc";
     }
+    if (tableKey === "parts") {
+      const selSort = document.getElementById("sel-parts-sort") as HTMLSelectElement | null;
+      if (selSort) {
+        const key = `${s.col}::${s.dir}`;
+        if (Array.from(selSort.options).some((o) => o.value === key)) {
+          selSort.value = key;
+        }
+      }
+    }
+    renderAll();
+  }
+
+  function onPartsSortDropdownChange(val: string) {
+    const [col, dir] = String(val || "delta_day_v::desc").split("::");
+    if (col && (dir === "asc" || dir === "desc")) {
+      STATE.sort.parts = { col, dir };
+      renderAll();
+    }
+  }
+
+  function onPartsTopNChange(val: string) {
+    STATE.partsTopN = val || "ALL";
     renderAll();
   }
 
@@ -1133,14 +1397,23 @@ export async function bootDashboardEngine() {
 
     const selMf = document.getElementById("sel-mf") as HTMLSelectElement | null;
     if (selMf) {
-      selMf.innerHTML = `<option value="ALL">All MF</option>`;
-      (m.minifactories || []).forEach((mf: string) => {
-        const opt = document.createElement("option");
-        opt.value = mf;
-        opt.textContent = mf;
-        selMf.appendChild(opt);
-      });
-      selMf.value = STATE.mf;
+      const isMfLocked = CURRENT_USER && (CURRENT_USER.role === "PRODUCTION_COORDINATOR" || CURRENT_USER.role === "MF_MANAGER") && CURRENT_USER.assigned_mf && CURRENT_USER.assigned_mf !== "ALL";
+      if (isMfLocked) {
+        selMf.innerHTML = `<option value="${escHtml(CURRENT_USER.assigned_mf)}">${escHtml(CURRENT_USER.assigned_mf)}</option>`;
+        STATE.mf = CURRENT_USER.assigned_mf;
+        selMf.value = CURRENT_USER.assigned_mf;
+        selMf.disabled = true;
+      } else {
+        selMf.disabled = false;
+        selMf.innerHTML = `<option value="ALL">All MF</option>`;
+        (m.minifactories || []).forEach((mf: string) => {
+          const opt = document.createElement("option");
+          opt.value = mf;
+          opt.textContent = mf;
+          selMf.appendChild(opt);
+        });
+        selMf.value = STATE.mf;
+      }
     }
 
     const selLine = document.getElementById("sel-line") as HTMLSelectElement | null;
@@ -1175,6 +1448,109 @@ export async function bootDashboardEngine() {
       if (STATE.selectedDate) {
         selDate.value = STATE.selectedDate;
       }
+      const firstCalDate = calList.length ? calList[0].date : STATE.selectedDate;
+      const lastCalDate = calList.length ? calList[calList.length - 1].date : STATE.selectedDate;
+      if (!STATE.startDate || (firstCalDate && STATE.startDate < firstCalDate) || (lastCalDate && STATE.startDate > lastCalDate)) {
+        STATE.startDate = firstCalDate || STATE.selectedDate || "";
+      }
+      if (!STATE.endDate || (firstCalDate && STATE.endDate < firstCalDate) || (lastCalDate && STATE.endDate > lastCalDate)) {
+        STATE.endDate = STATE.selectedDate || lastCalDate || "";
+      }
+      if (STATE.startDate && STATE.endDate && STATE.startDate > STATE.endDate) {
+        STATE.startDate = STATE.endDate;
+      }
+      syncDateRangeUI();
+    }
+
+    // Build date options for Production Planner & Team Leader views (fallback to full period month if Calendar.xlsx missing)
+    const roleCalList = (m.calendar && m.calendar.length)
+      ? m.calendar
+      : (() => {
+          const [yrStr, moStr] = String(STATE.periodYm || "2026-12").split("-");
+          const yr = Number(yrStr) || 2026;
+          const mo = Number(moStr) || 12;
+          const daysInMo = new Date(yr, mo, 0).getDate();
+          const monShort = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+          const out: any[] = [];
+          for (let d = 1; d <= daysInMo; d++) {
+            const iso = `${yr}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+            const dt = new Date(yr, mo - 1, d);
+            const isSun = dt.getDay() === 0;
+            out.push({ date: iso, display: `${String(d).padStart(2, "0")}-${monShort[mo - 1] || moStr}`, is_working: !isSun });
+          }
+          return out;
+        })();
+
+    const serverToday = String(m.server_today || "");
+    const defaultRoleDate = STATE.selectedDate || (roleCalList.length ? roleCalList[0].date : "");
+    const defaultTLDate = (serverToday && roleCalList.some((c: any) => c.date === serverToday))
+      ? serverToday
+      : defaultRoleDate;
+    if (!STATE.plannerDate || !roleCalList.some((c: any) => c.date === STATE.plannerDate)) {
+      STATE.plannerDate = defaultRoleDate;
+    }
+    if (!STATE.tlDate || !roleCalList.some((c: any) => c.date === STATE.tlDate)) {
+      STATE.tlDate = defaultTLDate;
+    }
+
+    const selWfDate = document.getElementById("sel-wf-date") as HTMLSelectElement | null;
+    if (selWfDate) {
+      const prevWfDate = selWfDate.value || "ALL";
+      selWfDate.innerHTML = "";
+      const optAll = document.createElement("option");
+      optAll.value = "ALL";
+      optAll.textContent = "All Dates (Past & Today)";
+      selWfDate.appendChild(optAll);
+      roleCalList.forEach((c: any) => {
+        const opt = document.createElement("option");
+        opt.value = c.date;
+        opt.textContent = `${c.display}${c.date === serverToday ? " (Today)" : ""}`;
+        selWfDate.appendChild(opt);
+      });
+      selWfDate.value = Array.from(selWfDate.options).some((o) => o.value === prevWfDate) ? prevWfDate : "ALL";
+    }
+
+    const selPlDate = document.getElementById("sel-pl-date") as HTMLSelectElement | null;
+    if (selPlDate) {
+      selPlDate.innerHTML = "";
+      roleCalList.forEach((c: any) => {
+        const opt = document.createElement("option");
+        opt.value = c.date;
+        opt.textContent = `${c.display} (${c.is_working ? "Working" : "Off"})`;
+        selPlDate.appendChild(opt);
+      });
+      if (STATE.plannerDate) selPlDate.value = STATE.plannerDate;
+    }
+
+    const selTlDate = document.getElementById("sel-tl-date") as HTMLSelectElement | null;
+    if (selTlDate) {
+      selTlDate.innerHTML = "";
+      roleCalList.forEach((c: any) => {
+        const opt = document.createElement("option");
+        opt.value = c.date;
+        opt.textContent = `${c.display} (${c.is_working ? "Working" : "Off"})`;
+        selTlDate.appendChild(opt);
+      });
+      if (STATE.tlDate) selTlDate.value = STATE.tlDate;
+    }
+
+    const selPlPreset = document.getElementById("pl-add-preset") as HTMLSelectElement | null;
+    if (selPlPreset) {
+      selPlPreset.innerHTML = `<option value="">-- Select from Master / Demand Catalog or Enter Below --</option>`;
+      const sortedProds = [...(DATA.products || [])].sort((a: any, b: any) =>
+        `${a.mf}::${a.part}`.localeCompare(`${b.mf}::${b.part}`)
+      );
+      sortedProds.forEach((p: any) => {
+        const opt = document.createElement("option");
+        opt.value = JSON.stringify({ mf: p.mf || "MF1", line: p.line || p.mf || "MF1", part: p.part || "", name: p.name || p.part || "" });
+        opt.textContent = `[${p.mf || "MF"}] ${p.part} — ${p.name || ""} (${p.line || ""})`;
+        selPlPreset.appendChild(opt);
+      });
+    }
+
+    const inpTlName = document.getElementById("inp-tl-name") as HTMLInputElement | null;
+    if (inpTlName && STATE.tlName && !inpTlName.value) {
+      inpTlName.value = STATE.tlName;
     }
 
     const selRmpSupp = document.getElementById("sel-rmpm-supp") as HTMLSelectElement | null;
@@ -1241,27 +1617,160 @@ export async function bootDashboardEngine() {
 
   function onTopDateChange(newDate: string) {
     STATE.selectedDate = newDate;
+    STATE.endDate = newDate;
+    const { minDate } = getCalendarBounds();
+    if (STATE.rangePreset === "DAY") {
+      STATE.startDate = newDate;
+    } else if (!STATE.startDate || STATE.startDate > newDate) {
+      STATE.startDate = STATE.rangePreset === "MTD" && minDate ? minDate : newDate;
+    }
+    syncDateRangeUI();
     renderAll();
   }
 
+  function onDateRangeChange() {
+    const inpStart = document.getElementById("inp-range-start") as HTMLInputElement | null;
+    const inpEnd = document.getElementById("inp-range-end") as HTMLInputElement | null;
+    const { minDate, maxDate, defaultEndDate } = getCalendarBounds();
+
+    let s = (inpStart?.value || "").trim() || minDate || defaultEndDate;
+    let e = (inpEnd?.value || "").trim() || STATE.selectedDate || defaultEndDate;
+
+    if (minDate && s < minDate) s = minDate;
+    if (maxDate && e > maxDate) e = maxDate;
+    if (s && e && s > e) {
+      if (document.activeElement === inpStart) {
+        e = s;
+      } else {
+        s = e;
+      }
+    }
+
+    STATE.startDate = s;
+    STATE.endDate = e;
+    STATE.selectedDate = e;
+
+    if (s === minDate && e === defaultEndDate) {
+      STATE.rangePreset = "MTD";
+    } else if (s === minDate && e === maxDate) {
+      STATE.rangePreset = "FULL";
+    } else if (s === e) {
+      STATE.rangePreset = "DAY";
+    } else {
+      STATE.rangePreset = "CUSTOM";
+    }
+
+    syncDateRangeUI();
+    renderAll();
+  }
+
+  function applyDateRangePreset(preset: string) {
+    const { calList, minDate, maxDate, defaultEndDate } = getCalendarBounds();
+    const curEnd = STATE.endDate || STATE.selectedDate || defaultEndDate || maxDate;
+
+    if (preset === "MTD") {
+      STATE.startDate = minDate || defaultEndDate;
+      STATE.endDate = defaultEndDate || maxDate;
+      STATE.selectedDate = STATE.endDate;
+    } else if (preset === "FULL") {
+      STATE.startDate = minDate || defaultEndDate;
+      STATE.endDate = maxDate || defaultEndDate;
+      STATE.selectedDate = STATE.endDate;
+    } else if (preset === "DAY") {
+      STATE.startDate = curEnd;
+      STATE.endDate = curEnd;
+      STATE.selectedDate = curEnd;
+    } else if (preset === "7D") {
+      const endIdx = calList.findIndex((c: any) => c.date === curEnd);
+      if (endIdx >= 0) {
+        const startIdx = Math.max(0, endIdx - 6);
+        STATE.startDate = calList[startIdx].date;
+        STATE.endDate = calList[endIdx].date;
+      } else if (curEnd) {
+        const d = new Date(curEnd + "T00:00:00");
+        d.setDate(d.getDate() - 6);
+        const iso = d.toISOString().slice(0, 10);
+        STATE.startDate = minDate && iso < minDate ? minDate : iso;
+        STATE.endDate = curEnd;
+      }
+      STATE.selectedDate = STATE.endDate;
+    }
+
+    STATE.rangePreset = preset;
+    syncDateRangeUI();
+    renderAll();
+  }
+
+  function toggleSidebar(forceOpen?: boolean) {
+    const shell = document.getElementById("app-shell");
+    if (!shell) return;
+    const isMobile = window.innerWidth <= 960;
+    if (isMobile) {
+      if (typeof forceOpen === "boolean") {
+        shell.classList.toggle("sidebar-mobile-open", forceOpen);
+      } else {
+        shell.classList.toggle("sidebar-mobile-open");
+      }
+    } else {
+      if (typeof forceOpen === "boolean") {
+        shell.classList.toggle("sidebar-collapsed", !forceOpen);
+      } else {
+        shell.classList.toggle("sidebar-collapsed");
+      }
+    }
+    setTimeout(() => {
+      const allowed = CURRENT_USER ? getAllowedTabsForUser(CURRENT_USER) : [];
+      if (STATE.activeTab === "exec2" && allowed.includes("exec2")) drawProductionComboChart();
+      if (STATE.activeTab === "4m" && allowed.includes("4m")) draw4MSplitChart();
+      if (STATE.activeTab === "daily-exec" && allowed.includes("daily-exec")) renderDailyExecutiveUpdate();
+      if (STATE.activeTab === "manpower" && allowed.includes("manpower")) renderManpowerTab();
+    }, 210);
+  }
+
   function switchTab(tabId: string, btn: HTMLElement | null) {
+    const allowed = CURRENT_USER ? getAllowedTabsForUser(CURRENT_USER) : [];
+    if (CURRENT_USER && !allowed.includes(tabId)) {
+      tabId = allowed[0] || "team-leader";
+      btn = document.querySelector(`.tab-btn[data-tab="${tabId}"]`) as HTMLElement | null;
+    }
     STATE.activeTab = tabId;
     document.querySelectorAll(".view-pane").forEach(p => p.classList.remove("active"));
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
     document.getElementById("view-" + tabId)?.classList.add("active");
-    if (btn) btn.classList.add("active");
+    const targetBtn = btn || (document.querySelector(`.tab-btn[data-tab="${tabId}"]`) as HTMLElement | null);
+    if (targetBtn) targetBtn.classList.add("active");
+
+    const titleEl = document.getElementById("active-view-title");
+    if (titleEl) {
+      titleEl.textContent = getTabLabelForRole(tabId, CURRENT_USER?.role);
+    }
+
     const subBar = document.getElementById("rmpm-inline-subtabs");
-    if (subBar) subBar.classList.toggle("visible", tabId === "rmpm");
+    if (subBar) subBar.classList.toggle("visible", tabId === "rmpm" && allowed.includes("rmpm"));
+
+    // Close mobile sidebar drawer automatically after menu click
+    if (window.innerWidth <= 960) {
+      document.getElementById("app-shell")?.classList.remove("sidebar-mobile-open");
+    }
+
     setTimeout(() => {
-      drawProductionComboChart();
-      draw4MSplitChart();
-      renderDailyExecutiveUpdate();
-      renderManpowerTab();
+      if (tabId === "exec2" && allowed.includes("exec2")) drawProductionComboChart();
+      if (tabId === "4m" && allowed.includes("4m")) draw4MSplitChart();
+      if (tabId === "daily-exec" && allowed.includes("daily-exec")) renderDailyExecutiveUpdate();
+      if (tabId === "manpower" && allowed.includes("manpower")) renderManpowerTab();
+      if (tabId === "crm" && allowed.includes("crm")) renderCRMTab();
+      if (tabId === "planner" && allowed.includes("planner")) renderPlannerTab();
+      if (tabId === "team-leader" && allowed.includes("team-leader")) renderTeamLeaderTab();
+      if (tabId === "workflow" && allowed.includes("workflow")) renderWorkflowTab();
+      if (tabId === "users" && allowed.includes("users")) loadUsersDirectory();
     }, 30);
   }
 
   function onFilterChange() {
-    STATE.mf = (document.getElementById("sel-mf") as HTMLSelectElement | null)?.value || "ALL";
+    const isMfLocked = CURRENT_USER && (CURRENT_USER.role === "PRODUCTION_COORDINATOR" || CURRENT_USER.role === "MF_MANAGER") && CURRENT_USER.assigned_mf && CURRENT_USER.assigned_mf !== "ALL";
+    STATE.mf = isMfLocked
+      ? CURRENT_USER.assigned_mf
+      : ((document.getElementById("sel-mf") as HTMLSelectElement | null)?.value || "ALL");
     STATE.line = (document.getElementById("sel-line") as HTMLSelectElement | null)?.value || "ALL";
     STATE.targetSrc = (document.getElementById("sel-target-src") as HTMLSelectElement | null)?.value || "AUTO";
     STATE.planMode = (document.getElementById("sel-plan-mode") as HTMLSelectElement | null)?.value || "BOTH";
@@ -1302,14 +1811,17 @@ export async function bootDashboardEngine() {
     document.body.classList.toggle("light-mode");
     const isLight = document.body.classList.contains("light-mode");
     const btn = document.getElementById("btn-theme");
-    if (btn) btn.textContent = isLight ? "🌙" : "☀️";
-    drawProductionComboChart();
-    renderDailyExecutiveUpdate();
+    if (btn) btn.textContent = isLight ? "🌙 Switch to Dark Mode" : "☀️ Switch to Light Mode";
+    const allowed = CURRENT_USER ? getAllowedTabsForUser(CURRENT_USER) : [];
+    if (allowed.includes("exec2")) drawProductionComboChart();
+    if (allowed.includes("daily-exec")) renderDailyExecutiveUpdate();
   }
 
   function resetFilters() {
+    const isMfLocked = CURRENT_USER && (CURRENT_USER.role === "PRODUCTION_COORDINATOR" || CURRENT_USER.role === "MF_MANAGER") && CURRENT_USER.assigned_mf && CURRENT_USER.assigned_mf !== "ALL";
+    const defaultMf = isMfLocked ? CURRENT_USER.assigned_mf : "ALL";
     const selMf = document.getElementById("sel-mf") as HTMLSelectElement | null;
-    if (selMf) selMf.value = "ALL";
+    if (selMf) selMf.value = defaultMf;
     const selLn = document.getElementById("sel-line") as HTMLSelectElement | null;
     if (selLn) selLn.value = "ALL";
     const selPm = document.getElementById("sel-plan-mode") as HTMLSelectElement | null;
@@ -1320,47 +1832,98 @@ export async function bootDashboardEngine() {
     if (inpQ) inpQ.value = "";
     const inpP = document.getElementById("inp-part-search") as HTMLInputElement | null;
     if (inpP) inpP.value = "";
-    STATE.mf = "ALL";
+    STATE.mf = defaultMf;
     STATE.line = "ALL";
     STATE.planMode = "BOTH";
     STATE.scale = "M";
     STATE.partFilter = "DAY_ACT";
+    STATE.partsTopN = "ALL";
+    STATE.sort.parts = { col: "delta_day_v", dir: "desc" };
+    const selPSort = document.getElementById("sel-parts-sort") as HTMLSelectElement | null;
+    if (selPSort) selPSort.value = "delta_day_v::desc";
+    const selPTop = document.getElementById("sel-parts-topn") as HTMLSelectElement | null;
+    if (selPTop) selPTop.value = "ALL";
     document.querySelectorAll("#view-parts .panel-tools .btn-xs").forEach((b: any) => {
       if (b.id && b.id.startsWith("flt-")) b.classList.toggle("active", b.id === "flt-day-act");
     });
     STATE.graphSeries = "BOTH";
     STATE.rmpmWeek = "ALL";
     setGraphSeries("BOTH");
-    if (DATA?.meta?.default_ref_date) {
-      STATE.selectedDate = DATA.meta.default_ref_date;
-      const selDt = document.getElementById("sel-top-date") as HTMLSelectElement | null;
-      if (selDt) selDt.value = STATE.selectedDate;
+    const { minDate, defaultEndDate } = getCalendarBounds();
+    if (defaultEndDate) {
+      STATE.selectedDate = defaultEndDate;
+      STATE.startDate = minDate || defaultEndDate;
+      STATE.endDate = defaultEndDate;
+      STATE.rangePreset = "MTD";
+      syncDateRangeUI();
     }
     renderAll();
   }
 
   function renderAll() {
     if (!DATA) return;
-    const snap = computeMetricsForSelectedDate();
+    const role = CURRENT_USER?.role || "";
+    const allowed = getAllowedTabsForUser(CURRENT_USER);
+    const periodLbl = DATA?.meta?.period_label || formatYMDisplay(STATE.periodYm);
     const hdrSub = document.getElementById("hdr-sub-meta");
+
+    if (role === "TEAM_LEADER") {
+      if (hdrSub) {
+        hdrSub.textContent = `${CURRENT_USER.assigned_mf} • Shift ${CURRENT_USER.assigned_shift} • Period: ${periodLbl}`;
+      }
+      renderTeamLeaderTab();
+      return;
+    }
+
+    if (role === "SHIFT_SUPERVISOR") {
+      if (hdrSub) {
+        hdrSub.textContent = `Plant-Wide Shift ${CURRENT_USER.assigned_shift} Verification (Verify Only) • Period: ${periodLbl}`;
+      }
+      renderWorkflowTab();
+      return;
+    }
+
+    if (role === "PRODUCTION_PLANNER") {
+      if (hdrSub) {
+        hdrSub.textContent = `All Mini Factories • Shift-Level Production Plan & CRM Rollover • Period: ${periodLbl}`;
+      }
+      renderPlannerTab();
+      renderCRMTab();
+      return;
+    }
+
+    const snap = computeMetricsForSelectedDate();
     if (hdrSub) {
+      const scopePrefix = (role === "PRODUCTION_COORDINATOR" || role === "MF_MANAGER")
+        ? `${CURRENT_USER.assigned_mf} Scope • `
+        : "";
+      const dateSegment = snap.isCustomRange
+        ? `Range: ${snap.rangeLabel}`
+        : `Date: ${snap.displayDate}`;
       hdrSub.textContent =
-        `Selected Date: ${snap.displayDate} | Working Days Elapsed: ${snap.elapsedWorkDays}/${snap.totWorkDays} (${snap.prorataPct}% Prorata) | Remaining: ${snap.remainingWorkDays}d`;
+        `${scopePrefix}${dateSegment} | Working Days: ${snap.elapsedWorkDays}/${snap.totWorkDays} (${snap.prorataPct}% Prorata) | Remaining: ${snap.remainingWorkDays}d`;
     }
 
     const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
 
     renderKPIs(snap, filteredParts);
-    drawProductionComboChart(snap, filteredParts);
-    renderExecIIHalves(snap, filteredParts);
-    renderPartsTable(snap, filteredParts);
-    render4MTab(snap);
-    renderRMPMSchedule();
-    renderRMPMOtherSubtab();
-    renderCRMTab();
-    renderDailyExecutiveUpdate();
-    renderManpowerTab();
-    renderMissingPriceTab();
+    if (allowed.includes("exec2")) {
+      drawProductionComboChart(snap, filteredParts);
+      renderExecIIHalves(snap, filteredParts);
+    }
+    if (allowed.includes("parts")) renderPartsTable(snap, filteredParts);
+    if (allowed.includes("4m")) render4MTab(snap);
+    if (allowed.includes("rmpm")) {
+      renderRMPMSchedule();
+      renderRMPMOtherSubtab();
+    }
+    if (allowed.includes("crm")) renderCRMTab();
+    if (allowed.includes("daily-exec")) renderDailyExecutiveUpdate();
+    if (allowed.includes("manpower")) renderManpowerTab();
+    if (allowed.includes("missing-price")) renderMissingPriceTab();
+    if (allowed.includes("planner")) renderPlannerTab();
+    if (allowed.includes("team-leader")) renderTeamLeaderTab();
+    if (allowed.includes("workflow")) renderWorkflowTab();
   }
 
   function toggleCalloutDrawer() {
@@ -1388,7 +1951,7 @@ export async function bootDashboardEngine() {
     try { localStorage.setItem("EXEC2_CALLOUT_NOTES", JSON.stringify(CALLOUT_NOTES)); } catch { /* ignore */ }
     renderCalloutList();
     try {
-      await fetch("/api/save_callout", {
+      await apiFetch("/api/save_callout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...newItem, period: STATE.periodYm }),
@@ -1401,7 +1964,7 @@ export async function bootDashboardEngine() {
     try { localStorage.setItem("EXEC2_CALLOUT_NOTES", JSON.stringify(CALLOUT_NOTES)); } catch { /* ignore */ }
     renderCalloutList();
     try {
-      await fetch("/api/delete_callout", {
+      await apiFetch("/api/delete_callout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, period: STATE.periodYm }),
@@ -1800,10 +2363,14 @@ export async function bootDashboardEngine() {
     const fmtMetric = (v: number) => isVal ? fmtVal(v) : fmtQty(v);
     const divUnit = !isVal ? 1 : (STATE.scale === "M" ? 1e6 : (STATE.scale === "CR" ? 1e7 : (STATE.scale === "L" ? 1e5 : 1)));
     const fmtChartLbl = (v: number) => isVal ? Number(v).toFixed(1) : fmtQty(v);
-    const selDate = STATE.selectedDate || deu.cutoff_date || "";
+    const win = getActiveDateWindow();
+    const startDate = win.startDate || "";
+    const selDate = win.endDate || STATE.selectedDate || deu.cutoff_date || "";
 
     const filteredPartDaily = (deu.part_daily || []).filter((r: any) =>
-      (!selDate || r.date <= selDate) && matchesMFAndLine(r.mf, r.line)
+      (!startDate || r.date >= startDate) &&
+      (!selDate || r.date <= selDate) &&
+      matchesMFAndLine(r.mf, r.line)
     );
 
     const plantMap: Record<string, any> = {};
@@ -1905,6 +2472,7 @@ export async function bootDashboardEngine() {
 
       (deu.part_daily || []).forEach((r: any) => {
         if (!matchesMFAndLine(r.mf, r.line)) return;
+        if (startDate && r.date < startDate) return;
         if (selDate && r.date > selDate) return;
         const wNo = (CAL_MAP[r.date] && Number(CAL_MAP[r.date].week_no)) || 1;
         if (!prodWkMap[wNo]) prodWkMap[wNo] = { plan_q: 0, plan_v: 0, act_q: 0, act_v: 0 };
@@ -2647,7 +3215,7 @@ export async function bootDashboardEngine() {
     cur[field] = val;
     MANPOWER_ACTIONS[empKey] = cur;
     try {
-      await fetch("/api/save_manpower_action", {
+      await apiFetch("/api/save_manpower_action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2684,15 +3252,25 @@ export async function bootDashboardEngine() {
     const catF = (document.getElementById("sel-mp-cat") as HTMLSelectElement | null)?.value || "ALL";
     const qSearch = ((document.getElementById("inp-mp-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
 
+    const win = getActiveDateWindow();
+    const applySidebarRange = moF === "ALL" ||
+      (win.startDate && win.startDate.startsWith(moF)) ||
+      (win.endDate && win.endDate.startsWith(moF));
+
     const scopedDates = (mp.dates || []).filter((d: any) => {
       if (yrF !== "ALL" && d.year !== yrF) return false;
       if (moF !== "ALL" && d.month !== moF) return false;
-      if (STATE.selectedDate && d.date > STATE.selectedDate) return false;
+      if (applySidebarRange) {
+        if (win.startDate && d.date < win.startDate) return false;
+        if (win.endDate && d.date > win.endDate) return false;
+      } else if (STATE.selectedDate && d.date > STATE.selectedDate) {
+        return false;
+      }
       return true;
     });
     const validDateSet = new Set<string>(scopedDates.map((d: any) => d.date));
-    const selDateInScope = validDateSet.has(STATE.selectedDate)
-      ? STATE.selectedDate
+    const selDateInScope = validDateSet.has(win.endDate || STATE.selectedDate)
+      ? (win.endDate || STATE.selectedDate)
       : (scopedDates.length ? scopedDates[scopedDates.length - 1].date : "");
     const dispSelDate = CAL_MAP[selDateInScope]?.display || selDateInScope || "--";
 
@@ -3376,9 +3954,12 @@ export async function bootDashboardEngine() {
       .reduce((acc: number, r: any) => acc + (isVal ? r.tot_month_plan_v : r.tot_month_plan_q), 0);
     const machDailyAvg = machMonthTotal / totWorkDays;
 
-    const cal = DATA.meta.calendar || [];
+    const rawCal = DATA.meta.calendar || [];
+    const cal = snap.isCustomRange
+      ? rawCal.filter((c: any) => (!snap.startDate || c.date >= snap.startDate) && (!snap.endDate || c.date <= snap.endDate))
+      : rawCal;
     if (!cal.length) {
-      box.innerHTML = `<div style="padding:20px;color:var(--text-muted)">No calendar data available.</div>`;
+      box.innerHTML = `<div style="padding:20px;color:var(--text-muted)">No calendar data available for the selected date range.</div>`;
       return;
     }
 
@@ -3577,6 +4158,11 @@ export async function bootDashboardEngine() {
     const sel = document.getElementById("sel-top-date") as HTMLSelectElement | null;
     if (sel) sel.value = dateStr;
     STATE.selectedDate = dateStr;
+    STATE.endDate = dateStr;
+    if (STATE.rangePreset === "DAY" || (STATE.startDate && STATE.startDate > dateStr)) {
+      STATE.startDate = dateStr;
+    }
+    syncDateRangeUI();
     renderAll();
   }
 
@@ -3864,6 +4450,7 @@ export async function bootDashboardEngine() {
     { id: "tot_month_plan_q", label: "Month Plan" },
     { id: "day_plan_q", label: "Day Plan" },
     { id: "day_act_q", label: "Day Actual" },
+    { id: "delta_day_q", label: "Day Delta" },
     { id: "cumm_plan_q", label: "Cumm Plan" },
     { id: "prorata_q", label: "Prorata Plan" },
     { id: "cumm_act_q", label: "Cumm Actual" },
@@ -3915,10 +4502,21 @@ export async function bootDashboardEngine() {
     const cv = STATE.partsCols || {};
     const isVis = (id: string) => cv[id] !== false && (id !== "prorata_q" || showProrata);
 
+    const selPSort = document.getElementById("sel-parts-sort") as HTMLSelectElement | null;
+    if (selPSort && STATE.sort?.parts) {
+      const sortKey = `${STATE.sort.parts.col}::${STATE.sort.parts.dir}`;
+      if (Array.from(selPSort.options).some((o) => o.value === sortKey)) {
+        selPSort.value = sortKey;
+      }
+    }
+    const selPTop = document.getElementById("sel-parts-topn") as HTMLSelectElement | null;
+    if (selPTop) selPTop.value = STATE.partsTopN || "ALL";
+
     const hdrTitle = document.getElementById("parts-hdr-title");
     if (hdrTitle) {
       const modeLbl = STATE.partFilter === "DAY_ACT" ? "Selected Day Active (>1)" : (STATE.partFilter === "MTD" ? "MTD Active (>1)" : "All Products");
-      hdrTitle.textContent = `Product-Wise Day & Cumulative Plan vs Actual (${snap.displayDate}) — ${STATE.mf === "ALL" ? "All Mini Factories" : STATE.mf} [${modeLbl}]`;
+      const topLbl = STATE.partsTopN && STATE.partsTopN !== "ALL" ? ` • Top ${STATE.partsTopN} Delta` : "";
+      hdrTitle.textContent = `Product-Wise Day & Cumulative Plan vs Actual (${snap.displayDate}) — ${STATE.mf === "ALL" ? "All Mini Factories" : STATE.mf} [${modeLbl}${topLbl}]`;
     }
 
     let rows = filteredParts.filter(r => {
@@ -3935,6 +4533,15 @@ export async function bootDashboardEngine() {
     });
 
     rows = sortArray(rows, "parts");
+    const totalMatchedCount = rows.length;
+    if (STATE.partsTopN && STATE.partsTopN !== "ALL") {
+      const limitN = parseInt(String(STATE.partsTopN), 10);
+      if (Number.isFinite(limitN) && limitN > 0) {
+        rows = rows.slice(0, limitN);
+      }
+    }
+
+    const visibleColCount = PARTS_COL_DEFS.filter(c => isVis(c.id)).length || 1;
 
     const thParts = document.getElementById("th-parts");
     if (thParts) {
@@ -3947,6 +4554,7 @@ export async function bootDashboardEngine() {
       if (isVis("tot_month_plan_q")) thHtml += `<th class="num" onclick="setSort('parts','tot_month_plan_q')">Month Plan ${sortIcon('parts','tot_month_plan_q')}</th>`;
       if (isVis("day_plan_q")) thHtml += `<th class="num" onclick="setSort('parts','day_plan_q')">Day Plan ${sortIcon('parts','day_plan_q')}</th>`;
       if (isVis("day_act_q")) thHtml += `<th class="num" onclick="setSort('parts','day_act_q')">Day Actual ${sortIcon('parts','day_act_q')}</th>`;
+      if (isVis("delta_day_q")) thHtml += `<th class="num" onclick="setSort('parts','delta_day_q')">Day Delta ${sortIcon('parts','delta_day_q')}</th>`;
       if (isVis("cumm_plan_q")) thHtml += `<th class="num" onclick="setSort('parts','cumm_plan_q')">Cumm Plan ${sortIcon('parts','cumm_plan_q')}</th>`;
       if (isVis("prorata_q")) thHtml += `<th class="num" onclick="setSort('parts','prorata_q')">Prorata Plan ${sortIcon('parts','prorata_q')}</th>`;
       if (isVis("cumm_act_q")) thHtml += `<th class="num" onclick="setSort('parts','cumm_act_q')">Cumm Actual ${sortIcon('parts','cumm_act_q')}</th>`;
@@ -3962,16 +4570,17 @@ export async function bootDashboardEngine() {
     const tbody = document.getElementById("tb-parts");
     if (!tbody) return;
     tbody.innerHTML = "";
-    let tMQ = 0, tDPQ = 0, tDAQ = 0, tCPQ = 0, tPrQ = 0, tCAQ = 0, tCDQ = 0, tCAV = 0, tCDV = 0;
+    let tMQ = 0, tDPQ = 0, tDAQ = 0, tDDQ = 0, tCPQ = 0, tPrQ = 0, tCAQ = 0, tCDQ = 0, tCAV = 0, tCDV = 0;
 
     if (rows.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="16" class="center" style="padding:18px;color:var(--text-muted)">No products match the active filter (${STATE.partFilter === "DAY_ACT" ? "Selected Day Plan/Actual > 1" : "current filter"}). Switch to <strong>MTD Active (&gt;1)</strong> or <strong>All Products</strong> to view all items.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="${visibleColCount}" class="center" style="padding:18px;color:var(--text-muted)">No products match the active filter (${STATE.partFilter === "DAY_ACT" ? "Selected Day Plan/Actual > 1" : "current filter"}). Switch to <strong>MTD Active (&gt;1)</strong> or <strong>All Products</strong> to view all items.</td></tr>`;
     }
 
     rows.forEach(r => {
       tMQ += r.tot_month_plan_q;
       tDPQ += r.day_plan_q;
       tDAQ += r.day_act_q;
+      tDDQ += r.delta_day_q;
       tCPQ += r.cumm_plan_q;
       tPrQ += r.prorata_q;
       tCAQ += r.cumm_act_q;
@@ -3979,16 +4588,28 @@ export async function bootDashboardEngine() {
       tCAV += r.cumm_act_v;
       tCDV += r.delta_cumm_v;
 
+      const canCoordDecide = CURRENT_USER && CURRENT_USER.role === "PRODUCTION_COORDINATOR" &&
+        (CURRENT_USER.assigned_mf === "ALL" || normalizeMFShortJS(CURRENT_USER.assigned_mf) === normalizeMFShortJS(r.mf));
+
       const devHtml = (r.devs && r.devs.length > 0)
-        ? r.devs.map((d: any) => `
+        ? r.devs.map((d: any) => {
+            const wfSt = String(d.Workflow_Status || "PENDING_MF_MANAGER");
+            const showCoordBtns = canCoordDecide && wfSt === "PENDING_COORDINATOR";
+            return `
             <div style="margin-bottom:5px;padding-bottom:4px;border-bottom:1px dashed var(--border);">
               <span class="m4-badge m4-${escHtml(d["4M Category"])}">${escHtml(d["4M Category"])}</span>
               ${d.Escalation && d.Escalation !== "None" ? `<span class="esc-badge">Esc: ${escHtml(d.Escalation)}</span>` : ""}
+              ${wfStatusBadgeHtml(wfSt)}
               <button class="btn-edit" style="margin-left:4px;" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">Edit</button>
+              ${showCoordBtns ? `
+                <button class="btn-xs" style="margin-left:3px;background:var(--green);color:#fff;border-color:var(--green);" onclick="quickCoordinator4MDecision('${escHtml(d.Entry_ID)}','ACCEPT')">✓ Accept</button>
+                <button class="btn-xs" style="margin-left:2px;background:var(--red);color:#fff;border-color:var(--red);" onclick="quickCoordinator4MDecision('${escHtml(d.Entry_ID)}','REJECT')">✕ Reject</button>
+              ` : ""}
               <div style="margin-top:2px;"><strong>Issue:</strong> ${escHtml(d.Issues)}</div>
               <div><strong>Action:</strong> ${escHtml(d["Action Taken"])} (${escHtml(d.Responsible)}, ${escHtml(d["Target Date"])})</div>
             </div>
-          `).join("")
+          `;
+          }).join("")
         : `<span style="color:var(--text-muted)">--</span>`;
 
       const tr = document.createElement("tr");
@@ -4001,6 +4622,7 @@ export async function bootDashboardEngine() {
       if (isVis("tot_month_plan_q")) rowHtml += `<td class="num">${fmtQty(r.tot_month_plan_q)}</td>`;
       if (isVis("day_plan_q")) rowHtml += `<td class="num" style="color:var(--blue);font-weight:700">${fmtQty(r.day_plan_q)}</td>`;
       if (isVis("day_act_q")) rowHtml += `<td class="num" style="color:var(--green);font-weight:800">${fmtQty(r.day_act_q)}</td>`;
+      if (isVis("delta_day_q")) rowHtml += `<td class="num" style="color:${r.delta_day_q >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:800">${r.delta_day_q >= 0 ? '+' : ''}${fmtQty(r.delta_day_q)}</td>`;
       if (isVis("cumm_plan_q")) rowHtml += `<td class="num">${fmtQty(r.cumm_plan_q)}</td>`;
       if (isVis("prorata_q")) rowHtml += `<td class="num">${fmtQty(r.prorata_q)}</td>`;
       if (isVis("cumm_act_q")) rowHtml += `<td class="num" style="font-weight:800">${fmtQty(r.cumm_act_q)}</td>`;
@@ -4018,11 +4640,15 @@ export async function bootDashboardEngine() {
     const tfParts = document.getElementById("tf-parts");
     if (tfParts) {
       const leadColsCount = ["add4m", "mf", "part", "name", "unit_price"].filter(id => isVis(id)).length;
+      const totLabel = rows.length < totalMatchedCount
+        ? `TOTAL (Top ${rows.length} of ${totalMatchedCount} Products)`
+        : `TOTAL (${rows.length} Products)`;
       let tfHtml = "<tr>";
-      if (leadColsCount > 0) tfHtml += `<td colspan="${leadColsCount}">TOTAL (${rows.length} Products)</td>`;
+      if (leadColsCount > 0) tfHtml += `<td colspan="${leadColsCount}">${totLabel}</td>`;
       if (isVis("tot_month_plan_q")) tfHtml += `<td class="num">${fmtQty(tMQ)}</td>`;
       if (isVis("day_plan_q")) tfHtml += `<td class="num">${fmtQty(tDPQ)}</td>`;
       if (isVis("day_act_q")) tfHtml += `<td class="num">${fmtQty(tDAQ)}</td>`;
+      if (isVis("delta_day_q")) tfHtml += `<td class="num" style="color:${tDDQ >= 0 ? 'var(--green)' : 'var(--red)'}">${tDDQ >= 0 ? '+' : ''}${fmtQty(tDDQ)}</td>`;
       if (isVis("cumm_plan_q")) tfHtml += `<td class="num">${fmtQty(tCPQ)}</td>`;
       if (isVis("prorata_q")) tfHtml += `<td class="num">${fmtQty(tPrQ)}</td>`;
       if (isVis("cumm_act_q")) tfHtml += `<td class="num">${fmtQty(tCAQ)}</td>`;
@@ -4418,15 +5044,20 @@ export async function bootDashboardEngine() {
     const sel = document.getElementById("m-part-sel") as HTMLSelectElement | null;
     if (!sel) return;
     sel.innerHTML = `<option value="ALL">ALL — All Products (Common)</option>`;
-    (DATA?.products || [])
-      .filter((p: any) => !mf || p.mf === mf)
-      .forEach((p: any) => {
-        const opt = document.createElement("option");
-        opt.value = p.part;
-        opt.textContent = `${p.part} — ${p.name}`;
-        opt.dataset.prodName = p.name;
-        sel.appendChild(opt);
-      });
+    const seen = new Set<string>();
+    const addCandidate = (part: string, name: string, itemMf: string) => {
+      if (mf && normalizeMFShortJS(itemMf) !== normalizeMFShortJS(mf)) return;
+      const pKey = String(part || "").trim();
+      if (!pKey || pKey === "ALL" || seen.has(pKey)) return;
+      seen.add(pKey);
+      const opt = document.createElement("option");
+      opt.value = pKey;
+      opt.textContent = `${pKey} — ${name || pKey}`;
+      opt.dataset.prodName = name || pKey;
+      sel.appendChild(opt);
+    };
+    (DATA?.products || []).forEach((p: any) => addCandidate(p.part, p.name, p.mf));
+    (DATA?.planner_rows || []).forEach((r: any) => addCandidate(r.part, r.name, r.mf));
     sel.value = selectedPart && selectedPart !== "" ? selectedPart : "ALL";
     if (sel.value !== (selectedPart || "ALL") && selectedPart && selectedPart !== "ALL") {
       const opt = document.createElement("option");
@@ -4486,48 +5117,84 @@ export async function bootDashboardEngine() {
     }
   }
 
-  function openNew4MModal(_key: string, _level: string, mf: string, part: string, name: string) {
+  function configure4MModalForRole(isEdit: boolean, shiftVal = "", entryDateVal = "") {
+    const isMfm = CURRENT_USER?.role === "MF_MANAGER";
+    const canDelete = isEdit && CURRENT_USER && ["PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD", "OPERATION_HEAD"].includes(CURRENT_USER.role);
+    const mfmWrap = document.getElementById("m-mfm-remark-wrap");
+    if (mfmWrap) mfmWrap.style.display = isMfm ? "block" : "none";
+    const mfmBtn = document.getElementById("btn-save-4m-mfm");
+    if (mfmBtn) mfmBtn.style.display = isMfm ? "inline-block" : "none";
+    const delBtn = document.getElementById("btn-del-4m");
+    if (delBtn) delBtn.style.display = canDelete ? "inline-block" : "none";
     const setVal = (id: string, v: string) => {
-      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
       if (el) el.value = v;
     };
+    setVal("m-shift", shiftVal || (CURRENT_USER?.assigned_shift && CURRENT_USER.assigned_shift !== "ALL" ? CURRENT_USER.assigned_shift : "ALL"));
+    setVal("m-entry-date", entryDateVal || STATE.tlDate || STATE.selectedDate || "");
+  }
+
+  function openNew4MModal(_key: string, _level: string, mf: string, part: string, name: string, shiftOpt = "", dateOpt = "") {
+    const setVal = (id: string, v: string) => {
+      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
+      if (el) el.value = v;
+    };
+    const effectiveMf = (CURRENT_USER && ["TEAM_LEADER", "PRODUCTION_COORDINATOR", "MF_MANAGER"].includes(CURRENT_USER.role) && CURRENT_USER.assigned_mf !== "ALL")
+      ? CURRENT_USER.assigned_mf
+      : mf;
     const titleEl = document.getElementById("modal-4m-title");
-    if (titleEl) titleEl.textContent = `Add New 4M Deviation & Escalation — ${mf}`;
+    if (titleEl) titleEl.textContent = `Add New 4M Deviation & Escalation — ${effectiveMf}${shiftOpt && shiftOpt !== "ALL" ? ` (Shift ${shiftOpt})` : ""}`;
     setVal("m-entry-id", "");
-    setVal("m-mf", mf);
+    setVal("m-mf", effectiveMf);
     const initPart = (part && part !== "ALL") ? part : "ALL";
-    populate4MPartDropdown(mf, initPart);
+    populate4MPartDropdown(effectiveMf, initPart);
     setVal("m-scope", initPart === "ALL" ? "ALL" : "PART");
     const selPart = document.getElementById("m-part-sel") as HTMLSelectElement | null;
     if (selPart) selPart.disabled = initPart === "ALL";
     setVal("m-part", initPart);
     setVal("m-name", initPart === "ALL" ? "All Products (Common)" : (name || initPart));
     setVal("m-level", initPart === "ALL" ? "MF" : "PART");
-    setVal("m-key", initPart === "ALL" ? `MF::${mf}::ALL` : `PART::${mf}::${initPart}`);
+    setVal("m-key", initPart === "ALL" ? `MF::${effectiveMf}::ALL` : `PART::${effectiveMf}::${initPart}`);
     setVal("m-4m", "Machine");
     setVal("m-rec", "Yes");
     setVal("m-issues", "");
     setVal("m-action", "");
-    setVal("m-resp", "");
-    setVal("m-target", "");
+    setVal("m-resp", CURRENT_USER?.full_name || "");
+    setVal("m-target", dateOpt || STATE.tlDate || STATE.selectedDate || "");
     setVal("m-esc", "None");
     setVal("m-status", "Open");
-    const delBtn = document.getElementById("btn-del-4m");
-    if (delBtn) delBtn.style.display = "none";
+    setVal("m-mfm-remark", "");
+    configure4MModalForRole(false, shiftOpt, dateOpt);
     document.getElementById("modal-4m")?.classList.add("open");
+  }
+
+  function openTLRow4MModal(idx: number) {
+    const row = TL_VISIBLE_ROWS[idx];
+    if (!row) return;
+    openNew4MModal(`PART::${row.mf}::${row.part}`, "PART", row.mf, row.part, row.name, row.shift, row.date);
+  }
+
+  function openTLCommon4MModal() {
+    const mf = (CURRENT_USER?.role === "TEAM_LEADER" && CURRENT_USER.assigned_mf !== "ALL")
+      ? CURRENT_USER.assigned_mf
+      : (STATE.tlMf !== "ALL" ? STATE.tlMf : "MF1");
+    const shift = (CURRENT_USER?.role === "TEAM_LEADER" || CURRENT_USER?.role === "SHIFT_SUPERVISOR")
+      ? CURRENT_USER.assigned_shift
+      : (STATE.tlShift || "A");
+    openNew4MModal(`MF::${mf}::ALL`, "MF", mf, "ALL", "All Products (Common)", shift, STATE.tlDate || STATE.selectedDate || "");
   }
 
   function openEdit4MModal(entryId: string) {
     const existing = DEV_LIST.find(d => d.Entry_ID === entryId);
     if (!existing) return;
     const setVal = (id: string, v: string) => {
-      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
       if (el) el.value = v;
     };
     const mf = existing["Mini Factory"] || "";
     const initPart = (existing["Product Number"] && existing["Product Number"] !== "ALL") ? existing["Product Number"] : "ALL";
     const titleEl = document.getElementById("modal-4m-title");
-    if (titleEl) titleEl.textContent = `Edit 4M Action & Escalation — ${mf}`;
+    if (titleEl) titleEl.textContent = `Edit 4M Action & Escalation — ${mf}${existing.Shift && existing.Shift !== "ALL" ? ` (Shift ${existing.Shift})` : ""}`;
     setVal("m-entry-id", existing.Entry_ID);
     setVal("m-mf", mf);
     populate4MPartDropdown(mf, initPart);
@@ -4546,8 +5213,8 @@ export async function bootDashboardEngine() {
     setVal("m-target", existing["Target Date"] || "");
     setVal("m-esc", existing["Escalation"] || "None");
     setVal("m-status", existing["Status"] || "Open");
-    const delBtn = document.getElementById("btn-del-4m");
-    if (delBtn) delBtn.style.display = "inline-block";
+    setVal("m-mfm-remark", existing["MF_Manager_Remark"] || "");
+    configure4MModalForRole(true, existing.Shift || "ALL", existing.Entry_Date || "");
     document.getElementById("modal-4m")?.classList.add("open");
   }
 
@@ -4555,11 +5222,11 @@ export async function bootDashboardEngine() {
     document.getElementById("modal-4m")?.classList.remove("open");
   }
 
-  async function save4MModal() {
-    const getVal = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value || "";
+  async function save4MModal(mfManagerSubmit = false) {
+    const getVal = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null)?.value || "";
     let entryId = getVal("m-entry-id");
     if (!entryId) entryId = "DEV_" + Date.now();
-    const payload = {
+    const payload: any = {
       Entry_ID: entryId,
       Key: getVal("m-key"),
       Level: getVal("m-level"),
@@ -4574,50 +5241,61 @@ export async function bootDashboardEngine() {
       "Target Date": getVal("m-target"),
       Escalation: getVal("m-esc"),
       Status: getVal("m-status"),
+      Shift: getVal("m-shift") || "ALL",
+      Entry_Date: getVal("m-entry-date") || STATE.tlDate || STATE.selectedDate || "",
+      MF_Manager_Remark: getVal("m-mfm-remark"),
+      mf_manager_submit: Boolean(mfManagerSubmit),
     };
 
-    const idx = DEV_LIST.findIndex(d => d.Entry_ID === entryId);
-    if (idx >= 0) DEV_LIST[idx] = payload;
-    else DEV_LIST.push(payload);
-    renderAll();
-
     try {
-      const res = await fetch("/api/save_4m", {
+      const res = await apiFetch("/api/save_4m", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...payload, period: STATE.periodYm }),
       });
-      if (res.ok) {
-        const j = await res.json();
-        if (Array.isArray(j.deviations)) DEV_LIST = j.deviations;
-        renderAll();
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (j.payload) {
+          applyFreshPayload(j.payload);
+        } else if (Array.isArray(j.deviations)) {
+          DEV_LIST = j.deviations;
+          renderAll();
+        }
+        if (CURRENT_USER?.role === "TEAM_LEADER") {
+          setRoleBanner("tl-status-msg", "ok", `✔ 4M Issue saved and routed to Shift ${escHtml(CURRENT_USER.assigned_shift)} Supervisor for verification.`);
+        } else if (mfManagerSubmit) {
+          setRoleBanner("wf-status-msg", "ok", "✔ Mini Factory 4M Deviation, Root Cause & Recoverability finalized and escalated to Plant Head.");
+        }
+        close4MModal();
+      } else {
+        const msg = j.error || "Unable to save 4M issue.";
+        if (CURRENT_USER?.role === "TEAM_LEADER") setRoleBanner("tl-status-msg", "err", escHtml(msg));
+        else setRoleBanner("wf-status-msg", "err", escHtml(msg));
       }
     } catch {
-      localStorage.setItem("EXEC2_4M_LIST_CACHE", JSON.stringify(DEV_LIST));
+      setRoleBanner("tl-status-msg", "err", "Network error while saving 4M issue.");
     }
-    close4MModal();
   }
 
   async function delete4MModal() {
     const entryId = (document.getElementById("m-entry-id") as HTMLInputElement | null)?.value || "";
     if (!entryId) return;
-    DEV_LIST = DEV_LIST.filter(d => d.Entry_ID !== entryId);
-    renderAll();
 
     try {
-      const res = await fetch("/api/delete_4m", {
+      const res = await apiFetch("/api/delete_4m", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ Entry_ID: entryId, period: STATE.periodYm }),
       });
-      if (res.ok) {
-        const j = await res.json();
-        if (Array.isArray(j.deviations)) DEV_LIST = j.deviations;
-        renderAll();
+      const j = await res.json().catch(() => ({ ok: false }));
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        else if (Array.isArray(j.deviations)) {
+          DEV_LIST = j.deviations;
+          renderAll();
+        }
       }
-    } catch {
-      localStorage.setItem("EXEC2_4M_LIST_CACHE", JSON.stringify(DEV_LIST));
-    }
+    } catch { /* ignore */ }
     close4MModal();
   }
 
@@ -4641,7 +5319,7 @@ export async function bootDashboardEngine() {
     const excList = Array.isArray(DATA?.missing_price_exceptions) ? DATA.missing_price_exceptions : [];
     const tabBtn = document.getElementById("btn-tab-missing-price");
     if (tabBtn) {
-      tabBtn.textContent = `8. Missing Price Exception (${excList.length})`;
+      tabBtn.textContent = `Missing Price Exception (${excList.length})`;
     }
 
     const tb = document.getElementById("tb-missing-price");
@@ -5082,6 +5760,73 @@ export async function bootDashboardEngine() {
     const imgDeltaValChart = renderMFAndOverallDeltaLineChartPng(true, 940, 345);
     const imgDeltaQtyChart = renderMFAndOverallDeltaLineChartPng(false, 940, 345);
 
+    function wrapCellLines(ctx: CanvasRenderingContext2D, rawTxt: string, maxW: number, maxLines: number): string[] {
+      const clean = String(rawTxt || "").trim() || "--";
+      const words = clean.split(/\s+/);
+      const out: string[] = [];
+      let cur = "";
+      const truncFit = (s: string) => {
+        if (ctx.measureText(s).width <= maxW) return s;
+        let t = s;
+        while (t.length > 1 && ctx.measureText(t + "…").width > maxW) t = t.slice(0, -1);
+        return t + "…";
+      };
+      for (const w of words) {
+        const test = cur ? `${cur} ${w}` : w;
+        if (ctx.measureText(test).width <= maxW) {
+          cur = test;
+        } else {
+          if (cur) out.push(cur);
+          cur = ctx.measureText(w).width > maxW ? truncFit(w) : w;
+          if (out.length >= maxLines) break;
+        }
+      }
+      if (cur && out.length < maxLines) out.push(cur);
+      else if (cur && out.length === maxLines) {
+        out[maxLines - 1] = truncFit(out[maxLines - 1]);
+      }
+      return out.length ? out : ["--"];
+    }
+
+    function drawPillBadge(
+      ctx: CanvasRenderingContext2D,
+      cx: number,
+      cy: number,
+      maxW: number,
+      label: string,
+      bg: string,
+      fg: string,
+      fontStr: string
+    ) {
+      ctx.save();
+      ctx.font = fontStr;
+      let txt = String(label || "--");
+      while (txt.length > 2 && ctx.measureText(txt).width + 14 > maxW) txt = txt.slice(0, -1);
+      const tw = ctx.measureText(txt).width;
+      const bw = Math.min(maxW, tw + 14);
+      const bh = 20;
+      const bx = cx - bw / 2;
+      const by = cy - bh / 2;
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.fillStyle = fg;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(txt, cx, cy + 0.5);
+      ctx.restore();
+    }
+
+    function catColors(cat: string): { bg: string; fg: string } {
+      const c = String(cat || "").toLowerCase();
+      if (c === "machine") return { bg: "#fee2e2", fg: "#b91c1c" };
+      if (c === "material") return { bg: "#fef3c7", fg: "#b45309" };
+      if (c === "man") return { bg: "#dbeafe", fg: "#1d4ed8" };
+      if (c === "method") return { bg: "#ede9fe", fg: "#6d28d9" };
+      return { bg: "#f1f5f9", fg: "#64748b" };
+    }
+
     function render4MMiniFactoryCardPng(targetW: number, targetH: number) {
       const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
       const mfDeltaMap: Record<string, any> = {};
@@ -5124,87 +5869,180 @@ export async function bootDashboardEngine() {
         }
       });
 
-      function wrapLines(ctx: CanvasRenderingContext2D, txt: string, maxW: number) {
-        const words = String(txt || "--").split(/\s+/);
-        const out: string[] = [];
-        let line = "";
-        words.forEach(w => {
-          const test = line ? line + " " + w : w;
-          if (ctx.measureText(test).width > maxW && line) { out.push(line); line = w; }
-          else line = test;
-        });
-        if (line) out.push(line);
-        return out.length ? out : ["--"];
-      }
-
+      const scale = 3;
       const c = document.createElement("canvas");
-      c.width = targetW * 2;
-      c.height = targetH * 2;
+      c.width = targetW * scale;
+      c.height = targetH * scale;
       const ctx = c.getContext("2d")!;
-      ctx.scale(2, 2);
+      ctx.scale(scale, scale);
       ctx.imageSmoothingEnabled = true;
 
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, targetW, targetH);
-      ctx.strokeStyle = "#cbd5e1";
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(0, 0, targetW, targetH);
 
+      const bannerH = 36;
+      const hdrH = 32;
       ctx.fillStyle = "#17365d";
-      ctx.fillRect(0, 0, targetW, 28);
+      ctx.fillRect(0, 0, targetW, bannerH);
       ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 12.5px Segoe UI, Arial, sans-serif";
-      ctx.fillText("PART 1: MINIFACTORY OVERALL LEVEL — 4M DEVIATION & ROOT CAUSE (ALL PRODUCTS / COMMON)  |  Unit: Qty (Nos) & Value", 12, 19);
+      ctx.font = "bold 15px Segoe UI, Arial, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillText("PART 1: MINIFACTORY OVERALL LEVEL — 4M DEVIATION & ROOT CAUSE (ALL PRODUCTS / COMMON)  |  Unit: Qty (Nos) & Value", 14, bannerH / 2);
 
+      // Column widths sum to exact 1920px (targetW)
       const cols = [
-        { lbl: "Mini Factory", x: 10, w: 115 },
-        { lbl: "Cumm Delta (Qty)", x: 130, w: 125 },
-        { lbl: "Cumm Delta (Val)", x: 260, w: 130 },
-        { lbl: "Scope", x: 395, w: 145 },
-        { lbl: "4M", x: 545, w: 80 },
-        { lbl: "Issues / Root Cause", x: 630, w: 540 },
-        { lbl: "Action Taken", x: 1180, w: 515 },
-        { lbl: "Responsible", x: 1705, w: 165 },
+        { lbl: "Mini Factory", x: 0, w: 140, align: "left" as const },
+        { lbl: "Cumm Delta (Qty)", x: 140, w: 155, align: "right" as const },
+        { lbl: "Cumm Delta (Val)", x: 295, w: 155, align: "right" as const },
+        { lbl: "Scope", x: 450, w: 175, align: "left" as const },
+        { lbl: "4M", x: 625, w: 115, align: "center" as const },
+        { lbl: "Issues / Root Cause", x: 740, w: 510, align: "left" as const },
+        { lbl: "Action Taken", x: 1250, w: 485, align: "left" as const },
+        { lbl: "Responsible", x: 1735, w: targetW - 1735, align: "left" as const },
       ];
+
       ctx.fillStyle = "#e2e8f0";
-      ctx.fillRect(0, 28, targetW, 24);
+      ctx.fillRect(0, bannerH, targetW, hdrH);
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, bannerH + hdrH);
+      ctx.lineTo(targetW, bannerH + hdrH);
+      ctx.stroke();
+
       ctx.fillStyle = "#0f172a";
-      ctx.font = "bold 11px Segoe UI, Arial, sans-serif";
-      cols.forEach(col => ctx.fillText(col.lbl, col.x, 44));
-
-      let ry = 52;
-      ctx.font = "11px Segoe UI, Arial, sans-serif";
-      rows.slice(0, 6).forEach((r, i) => {
-        const issL = wrapLines(ctx, r.issue, cols[5].w - 10);
-        const actL = wrapLines(ctx, r.action, cols[6].w - 10);
-        const rH = Math.max(24, Math.max(issL.length, actL.length) * 14 + 8);
-        if (ry + rH > targetH - 4) return;
-
-        ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#f8fafc";
-        ctx.fillRect(0, ry, targetW, rH);
-        ctx.strokeStyle = "#e2e8f0";
-        ctx.strokeRect(0, ry, targetW, rH);
-
-        ctx.font = "bold 11px Segoe UI, Arial, sans-serif";
-        ctx.fillStyle = "#0f172a";
-        ctx.fillText(String(r.mf), cols[0].x, ry + 15);
-        ctx.fillStyle = String(r.cDeltaQ).startsWith("-") ? "#dc2626" : "#059669";
-        ctx.fillText(r.cDeltaQ, cols[1].x, ry + 15);
-        ctx.fillStyle = String(r.cDeltaV).startsWith("-") ? "#dc2626" : "#059669";
-        ctx.fillText(r.cDeltaV, cols[2].x, ry + 15);
-        ctx.fillStyle = "#475569";
-        ctx.fillText(String(r.scope).slice(0, 20), cols[3].x, ry + 15);
-        ctx.fillStyle = r.cat === "Machine" ? "#dc2626" : (r.cat === "Material" ? "#d97706" : "#2563eb");
-        ctx.fillText(r.cat, cols[4].x, ry + 15);
-
-        ctx.font = "11px Segoe UI, Arial, sans-serif";
-        ctx.fillStyle = "#0f172a";
-        issL.forEach((ln, li) => ctx.fillText(ln, cols[5].x, ry + 15 + li * 14));
-        actL.forEach((ln, li) => ctx.fillText(ln, cols[6].x, ry + 15 + li * 14));
-        ctx.fillText(String(r.resp), cols[7].x, ry + 15);
-
-        ry += rH;
+      ctx.font = "bold 13px Segoe UI, Arial, sans-serif";
+      ctx.textBaseline = "middle";
+      cols.forEach((col, ci) => {
+        if (ci > 0) {
+          ctx.beginPath();
+          ctx.moveTo(col.x, bannerH);
+          ctx.lineTo(col.x, bannerH + hdrH);
+          ctx.stroke();
+        }
+        ctx.textAlign = col.align;
+        const tx = col.align === "right" ? col.x + col.w - 10 : (col.align === "center" ? col.x + col.w / 2 : col.x + 10);
+        ctx.fillText(col.lbl, tx, bannerH + hdrH / 2);
       });
+
+      const bodyTop = bannerH + hdrH;
+      const bodyAvailH = targetH - bodyTop;
+      const visibleRows = rows.slice(0, 6);
+
+      if (visibleRows.length === 0) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "14px Segoe UI, Arial, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("No Mini Factory data available for the active filter.", targetW / 2, bodyTop + bodyAvailH / 2);
+      } else {
+        ctx.font = "13.5px Segoe UI, Arial, sans-serif";
+        const prepared = visibleRows.map((r) => {
+          const scopeL = wrapCellLines(ctx, r.scope, cols[3].w - 18, 2);
+          const issL = wrapCellLines(ctx, r.issue, cols[5].w - 20, 3);
+          const actL = wrapCellLines(ctx, r.action, cols[6].w - 20, 3);
+          const respL = wrapCellLines(ctx, r.resp, cols[7].w - 18, 2);
+          const lineCnt = Math.max(1, scopeL.length, issL.length, actL.length, respL.length);
+          return { r, scopeL, issL, actL, respL, weight: Math.max(1.4, lineCnt) };
+        });
+
+        // Expand row heights proportionally to fill 100% of bodyAvailH (eliminates bottom blank space)
+        const totalWeight = prepared.reduce((s, p) => s + p.weight, 0);
+        const rowHeights = prepared.map((p) => Math.floor((p.weight / totalWeight) * bodyAvailH));
+        const usedH = rowHeights.reduce((s, h) => s + h, 0);
+        if (rowHeights.length > 0) rowHeights[rowHeights.length - 1] += bodyAvailH - usedH;
+
+        let ry = bodyTop;
+        prepared.forEach((item, i) => {
+          const { r, scopeL, issL, actL, respL } = item;
+          const rH = rowHeights[i];
+          const midY = ry + rH / 2;
+
+          ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#f8fafc";
+          ctx.fillRect(0, ry, targetW, rH);
+
+          // Grid lines
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(0, ry + rH);
+          ctx.lineTo(targetW, ry + rH);
+          ctx.stroke();
+          cols.forEach((col, ci) => {
+            if (ci > 0) {
+              ctx.strokeStyle = "#e2e8f0";
+              ctx.beginPath();
+              ctx.moveTo(col.x, ry);
+              ctx.lineTo(col.x, ry + rH);
+              ctx.stroke();
+            }
+          });
+
+          const drawLinesInCell = (colIdx: number, lines: string[], color: string, fontStr: string) => {
+            const col = cols[colIdx];
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(col.x + 2, ry + 2, col.w - 4, rH - 4);
+            ctx.clip();
+            ctx.font = fontStr;
+            ctx.fillStyle = color;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            const lh = 17.5;
+            const totalTxtH = lines.length * lh;
+            const startY = midY - totalTxtH / 2 + lh / 2;
+            lines.forEach((ln, li) => ctx.fillText(ln, col.x + 10, startY + li * lh));
+            ctx.restore();
+          };
+
+          // MF
+          ctx.save();
+          ctx.font = "bold 13.5px Segoe UI, Arial, sans-serif";
+          ctx.fillStyle = "#0f172a";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(String(r.mf), cols[0].x + 10, midY);
+
+          // Cumm Delta Qty
+          ctx.textAlign = "right";
+          ctx.fillStyle = String(r.cDeltaQ).startsWith("-") ? "#dc2626" : "#059669";
+          ctx.fillText(r.cDeltaQ, cols[1].x + cols[1].w - 10, midY);
+
+          // Cumm Delta Val
+          ctx.fillStyle = r.cDeltaV === "--" ? "#64748b" : (String(r.cDeltaV).startsWith("-") ? "#dc2626" : "#059669");
+          ctx.fillText(r.cDeltaV, cols[2].x + cols[2].w - 10, midY);
+          ctx.restore();
+
+          // Scope
+          drawLinesInCell(3, scopeL, "#334155", "600 13px Segoe UI, Arial, sans-serif");
+
+          // 4M Category Badge
+          if (r.cat && r.cat !== "--") {
+            const cc = catColors(r.cat);
+            drawPillBadge(ctx, cols[4].x + cols[4].w / 2, midY, cols[4].w - 12, r.cat, cc.bg, cc.fg, "bold 12px Segoe UI, Arial, sans-serif");
+          } else {
+            ctx.save();
+            ctx.font = "13px Segoe UI, Arial, sans-serif";
+            ctx.fillStyle = "#94a3b8";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("--", cols[4].x + cols[4].w / 2, midY);
+            ctx.restore();
+          }
+
+          // Issues, Action Taken, Responsible
+          drawLinesInCell(5, issL, "#0f172a", "13.5px Segoe UI, Arial, sans-serif");
+          drawLinesInCell(6, actL, "#0f172a", "13.5px Segoe UI, Arial, sans-serif");
+          drawLinesInCell(7, respL, "#1e293b", "600 13px Segoe UI, Arial, sans-serif");
+
+          ry += rH;
+        });
+      }
+
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0.75, 0.75, targetW - 1.5, targetH - 1.5);
 
       return c.toDataURL("image/png");
     }
@@ -5215,77 +6053,209 @@ export async function bootDashboardEngine() {
         .sort((a: any, b: any) => a.delta_day_v - b.delta_day_v || a.delta_day_q - b.delta_day_q)
         .slice(0, 8);
 
+      const scale = 3;
       const c = document.createElement("canvas");
-      c.width = targetW * 2;
-      c.height = targetH * 2;
+      c.width = targetW * scale;
+      c.height = targetH * scale;
       const ctx = c.getContext("2d")!;
-      ctx.scale(2, 2);
+      ctx.scale(scale, scale);
       ctx.imageSmoothingEnabled = true;
 
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, targetW, targetH);
-      ctx.strokeStyle = "#cbd5e1";
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(0, 0, targetW, targetH);
 
+      const bannerH = 34;
+      const hdrH = 36;
       ctx.fillStyle = "#0f766e";
-      ctx.fillRect(0, 0, targetW, 28);
+      ctx.fillRect(0, 0, targetW, bannerH);
       ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 12.5px Segoe UI, Arial, sans-serif";
-      ctx.fillText(`PART 2: MINIFACTORY-WISE PRODUCT LEVEL — TOP 8 BY DATE DELTA VALUE (SELECTED DATE: ${snap.displayDate})  |  Unit : Qty`, 12, 19);
+      ctx.font = "bold 14.5px Segoe UI, Arial, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`PART 2: MINIFACTORY-WISE PRODUCT LEVEL — TOP 8 BY DATE DELTA VALUE (SELECTED DATE: ${snap.displayDate})  |  Unit : Qty`, 14, bannerH / 2);
 
+      // 13 columns summing to exact 1920px (Cumm Delta (Qty) removed; all 7 4M deviation columns added)
       const cols = [
-        { lbl: "MF", x: 10 },
-        { lbl: "Product No.", x: 110 },
-        { lbl: "Product Name", x: 255 },
-        { lbl: "Day Plan (Qty)", x: 640 },
-        { lbl: "Day Actual (Qty)", x: 820 },
-        { lbl: "Date Delta (Qty)", x: 1005 },
-        { lbl: "Cumm Delta (Qty)", x: 1190 },
-        { lbl: "4M / Action", x: 1385 },
+        { lbl: ["MF"], x: 0, w: 66, align: "left" as const },
+        { lbl: ["Product No."], x: 66, w: 136, align: "left" as const },
+        { lbl: ["Product Name"], x: 202, w: 214, align: "left" as const },
+        { lbl: ["Day Plan", "(Qty)"], x: 416, w: 82, align: "right" as const },
+        { lbl: ["Day Actual", "(Qty)"], x: 498, w: 84, align: "right" as const },
+        { lbl: ["Date Delta", "(Qty)"], x: 582, w: 92, align: "right" as const },
+        { lbl: ["4M", "Category"], x: 674, w: 102, align: "center" as const },
+        { lbl: ["Issues"], x: 776, w: 348, align: "left" as const },
+        { lbl: ["Action Taken"], x: 1124, w: 348, align: "left" as const },
+        { lbl: ["Responsible"], x: 1472, w: 132, align: "left" as const },
+        { lbl: ["Target", "Date"], x: 1604, w: 104, align: "center" as const },
+        { lbl: ["Recover-", "able?"], x: 1708, w: 100, align: "center" as const },
+        { lbl: ["Escalation"], x: 1808, w: targetW - 1808, align: "center" as const },
       ];
+
       ctx.fillStyle = "#e2e8f0";
-      ctx.fillRect(0, 28, targetW, 24);
+      ctx.fillRect(0, bannerH, targetW, hdrH);
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, bannerH + hdrH);
+      ctx.lineTo(targetW, bannerH + hdrH);
+      ctx.stroke();
+
       ctx.fillStyle = "#0f172a";
-      ctx.font = "bold 11px Segoe UI, Arial, sans-serif";
-      cols.forEach(col => ctx.fillText(col.lbl, col.x, 44));
-
-      const rowH = Math.max(22, Math.floor((targetH - 54) / Math.max(1, sortedParts.length)));
-      sortedParts.forEach((p: any, i: number) => {
-        const ry = 52 + i * rowH;
-        ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#f8fafc";
-        ctx.fillRect(0, ry, targetW, rowH);
-        ctx.strokeStyle = "#e2e8f0";
-        ctx.strokeRect(0, ry, targetW, rowH);
-
-        const firstDev = (p.devs && p.devs[0]) ? `${p.devs[0]["4M Category"] || ""}: ${p.devs[0]["Issues"] || p.devs[0]["Action Taken"] || "--"}` : "--";
-
-        ctx.font = "bold 11px Segoe UI, Arial, sans-serif";
-        ctx.fillStyle = "#0f172a";
-        ctx.fillText(String(p.mf), cols[0].x, ry + 15);
-        ctx.fillStyle = "#2563eb";
-        ctx.fillText(String(p.part), cols[1].x, ry + 15);
-        ctx.fillStyle = "#0f172a";
-        ctx.font = "11px Segoe UI, Arial, sans-serif";
-        ctx.fillText(String(p.name).slice(0, 48), cols[2].x, ry + 15);
-        ctx.fillText(fmtQty(p.day_plan_q), cols[3].x, ry + 15);
-        ctx.fillStyle = "#059669";
-        ctx.fillText(fmtQty(p.day_act_q), cols[4].x, ry + 15);
-        ctx.fillStyle = p.delta_day_q < 0 ? "#dc2626" : "#059669";
-        ctx.fillText((p.delta_day_q >= 0 ? "+" : "") + fmtQty(p.delta_day_q), cols[5].x, ry + 15);
-        ctx.font = "bold 11px Segoe UI, Arial, sans-serif";
-        ctx.fillStyle = p.delta_cumm_q < 0 ? "#dc2626" : "#059669";
-        ctx.fillText((p.delta_cumm_q >= 0 ? "+" : "") + fmtQty(p.delta_cumm_q), cols[6].x, ry + 15);
-        ctx.font = "10.5px Segoe UI, Arial, sans-serif";
-        ctx.fillStyle = "#334155";
-        ctx.fillText(String(firstDev).slice(0, 56), cols[7].x, ry + 15);
+      ctx.font = "bold 11.5px Segoe UI, Arial, sans-serif";
+      ctx.textBaseline = "middle";
+      cols.forEach((col, ci) => {
+        if (ci > 0) {
+          ctx.beginPath();
+          ctx.moveTo(col.x, bannerH);
+          ctx.lineTo(col.x, bannerH + hdrH);
+          ctx.stroke();
+        }
+        ctx.textAlign = col.align;
+        const tx = col.align === "right" ? col.x + col.w - 7 : (col.align === "center" ? col.x + col.w / 2 : col.x + 7);
+        if (col.lbl.length === 1) {
+          ctx.fillText(col.lbl[0], tx, bannerH + hdrH / 2);
+        } else {
+          ctx.fillText(col.lbl[0], tx, bannerH + hdrH / 2 - 7);
+          ctx.fillText(col.lbl[1], tx, bannerH + hdrH / 2 + 7);
+        }
       });
+
+      const bodyTop = bannerH + hdrH;
+      const bodyAvailH = targetH - bodyTop;
+      const count = sortedParts.length;
+
+      if (count === 0) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "14px Segoe UI, Arial, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("No product delta rows available for the selected date and filter.", targetW / 2, bodyTop + bodyAvailH / 2);
+      } else {
+        const baseRowH = Math.floor(bodyAvailH / count);
+        let ry = bodyTop;
+
+        sortedParts.forEach((p: any, i: number) => {
+          const rH = i === count - 1 ? (targetH - ry) : baseRowH;
+          const midY = ry + rH / 2;
+
+          ctx.fillStyle = i % 2 === 0 ? "#ffffff" : "#f8fafc";
+          ctx.fillRect(0, ry, targetW, rH);
+
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(0, ry + rH);
+          ctx.lineTo(targetW, ry + rH);
+          ctx.stroke();
+          cols.forEach((col, ci) => {
+            if (ci > 0) {
+              ctx.strokeStyle = "#e2e8f0";
+              ctx.beginPath();
+              ctx.moveTo(col.x, ry);
+              ctx.lineTo(col.x, ry + rH);
+              ctx.stroke();
+            }
+          });
+
+          const dev = (p.devs && p.devs.length > 0) ? p.devs[0] : null;
+          const devCat = (dev && String(dev["4M Category"] || "").trim()) || "--";
+          const devIssues = (dev && String(dev["Issues"] || "").trim()) || "--";
+          const devAction = (dev && String(dev["Action Taken"] || "").trim()) || "--";
+          const devResp = (dev && String(dev["Responsible"] || "").trim()) || "--";
+          const devTDate = (dev && String(dev["Target Date"] || "").trim()) || "--";
+          const devRec = (dev && String(dev["Recoverable"] || "").trim()) || "--";
+          const devEsc = (dev && String(dev["Escalation"] || "").trim()) || "None";
+
+          const maxTextLines = rH >= 56 ? 3 : 2;
+          const drawClippedLines = (colIdx: number, txt: string, color: string, fontStr: string, maxL = maxTextLines) => {
+            const col = cols[colIdx];
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(col.x + 2, ry + 2, col.w - 4, rH - 4);
+            ctx.clip();
+            ctx.font = fontStr;
+            const lines = wrapCellLines(ctx, txt, col.w - 14, maxL);
+            ctx.fillStyle = color;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            const lh = 15.5;
+            const totalH = lines.length * lh;
+            const startY = midY - totalH / 2 + lh / 2;
+            lines.forEach((ln, li) => ctx.fillText(ln, col.x + 7, startY + li * lh));
+            ctx.restore();
+          };
+
+          const drawSingle = (colIdx: number, txt: string, color: string, fontStr: string) => {
+            const col = cols[colIdx];
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(col.x + 2, ry + 2, col.w - 4, rH - 4);
+            ctx.clip();
+            ctx.font = fontStr;
+            ctx.fillStyle = color;
+            ctx.textAlign = col.align;
+            ctx.textBaseline = "middle";
+            const tx = col.align === "right" ? col.x + col.w - 7 : (col.align === "center" ? col.x + col.w / 2 : col.x + 7);
+            ctx.fillText(txt, tx, midY);
+            ctx.restore();
+          };
+
+          // 0: MF, 1: Product No., 2: Product Name
+          drawSingle(0, normalizeMFShortJS(p.mf) || String(p.mf), "#0f172a", "bold 12px Segoe UI, Arial, sans-serif");
+          drawSingle(1, String(p.part), "#1d4ed8", "bold 11.5px Segoe UI, Arial, sans-serif");
+          drawClippedLines(2, String(p.name), "#0f172a", "600 11.5px Segoe UI, Arial, sans-serif", maxTextLines);
+
+          // 3: Day Plan, 4: Day Actual, 5: Date Delta
+          drawSingle(3, fmtQty(p.day_plan_q), "#1e293b", "600 12px Segoe UI, Arial, sans-serif");
+          drawSingle(4, fmtQty(p.day_act_q), "#059669", "bold 12px Segoe UI, Arial, sans-serif");
+          drawSingle(5, (p.delta_day_q >= 0 ? "+" : "") + fmtQty(p.delta_day_q), p.delta_day_q < 0 ? "#dc2626" : "#059669", "bold 12px Segoe UI, Arial, sans-serif");
+
+          // 6: 4M Category
+          if (devCat !== "--") {
+            const cc = catColors(devCat);
+            drawPillBadge(ctx, cols[6].x + cols[6].w / 2, midY, cols[6].w - 10, devCat, cc.bg, cc.fg, "bold 11px Segoe UI, Arial, sans-serif");
+          } else {
+            drawSingle(6, "--", "#94a3b8", "11.5px Segoe UI, Arial, sans-serif");
+          }
+
+          // 7: Issues, 8: Action Taken, 9: Responsible
+          drawClippedLines(7, devIssues, devIssues === "--" ? "#94a3b8" : "#0f172a", "11.5px Segoe UI, Arial, sans-serif", maxTextLines);
+          drawClippedLines(8, devAction, devAction === "--" ? "#94a3b8" : "#0f172a", "11.5px Segoe UI, Arial, sans-serif", maxTextLines);
+          drawClippedLines(9, devResp, devResp === "--" ? "#94a3b8" : "#1e293b", "600 11.5px Segoe UI, Arial, sans-serif", 2);
+
+          // 10: Target Date
+          drawSingle(10, devTDate, devTDate === "--" ? "#94a3b8" : "#334155", "600 11.5px Segoe UI, Arial, sans-serif");
+
+          // 11: Recoverable?
+          if (devRec.toLowerCase() === "yes") {
+            drawPillBadge(ctx, cols[11].x + cols[11].w / 2, midY, cols[11].w - 12, "Yes", "#dcfce7", "#15803d", "bold 11px Segoe UI, Arial, sans-serif");
+          } else if (devRec.toLowerCase() === "no") {
+            drawPillBadge(ctx, cols[11].x + cols[11].w / 2, midY, cols[11].w - 12, "No", "#fee2e2", "#b91c1c", "bold 11px Segoe UI, Arial, sans-serif");
+          } else {
+            drawSingle(11, "--", "#94a3b8", "11.5px Segoe UI, Arial, sans-serif");
+          }
+
+          // 12: Escalation
+          if (devEsc && devEsc.toLowerCase() !== "none" && devEsc !== "--") {
+            drawPillBadge(ctx, cols[12].x + cols[12].w / 2, midY, cols[12].w - 10, devEsc, "#ffedd5", "#c2410c", "bold 10.5px Segoe UI, Arial, sans-serif");
+          } else {
+            drawSingle(12, "None", "#94a3b8", "11.5px Segoe UI, Arial, sans-serif");
+          }
+
+          ry += rH;
+        });
+      }
+
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0.75, 0.75, targetW - 1.5, targetH - 1.5);
 
       return c.toDataURL("image/png");
     }
 
-    const img4MPart1 = render4MMiniFactoryCardPng(1880, 265);
-    const img4MPart2 = render4MProductQtyCardPng(1880, 285);
+    // Aspect-ratio matched high-res canvases matching Slide 6 boxes (12.89 x 2.45 and 12.89 x 3.77)
+    const img4MPart1 = render4MMiniFactoryCardPng(1920, 365);
+    const img4MPart2 = render4MProductQtyCardPng(1920, 562);
 
     let ddmmyyyy = snap.displayDate || "";
     if (snap.selDate && snap.selDate.includes("-")) {
@@ -5430,9 +6400,9 @@ export async function bootDashboardEngine() {
         "Unit : Qty",
         "17365D"
       ) +
-      (img4MPart1 ? makePicXml(6, "M4Part1", "rId2", 0.22, 0.72, 12.89, 2.98) : "") +
-      (img4MPart2 ? makePicXml(7, "M4Part2", "rId3", 0.22, 3.80, 12.89, 3.16) : "") +
-      makeTextBoxXml(8, "Ftr6L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Part 1: MiniFactory Level  |  Part 2: MiniFactory-Wise Product Level Top 8 by Date Delta Val (Unit : Qty)", 10, true, "475569", "l")) +
+      (img4MPart1 ? makePicXml(6, "M4Part1", "rId2", 0.22, 0.70, 12.89, 2.45) : "") +
+      (img4MPart2 ? makePicXml(7, "M4Part2", "rId3", 0.22, 3.23, 12.89, 3.77) : "") +
+      makeTextBoxXml(8, "Ftr6L", 0.22, 7.05, 8.8, 0.35, makeParaXml("Part 1: MiniFactory Level  |  Part 2: MiniFactory-Wise Product Level Top 8 by Date Delta Val (Unit : Qty)", 10, true, "475569", "l")) +
       makeTextBoxXml(9, "Ftr6R", 10.5, 7.05, 2.6, 0.35, makeParaXml("4M & Root Cause", 10, true, "17365D", "r"));
     const slide6Xml = wrapSlideXml("F1F5F9", s6Shapes);
 
@@ -5648,7 +6618,7 @@ export async function bootDashboardEngine() {
     const btn = document.getElementById("btn-run-crm-rollover");
     if (btn) btn.textContent = "⏳ Saving to DB...";
     try {
-      const res = await fetch("/api/crm/run_rollover", {
+      const res = await apiFetch("/api/crm/run_rollover", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -5799,6 +6769,9 @@ export async function bootDashboardEngine() {
   async function switchActivePeriod(periodYm: string) {
     STATE.periodYm = periodYm;
     STATE.selectedDate = "";
+    STATE.startDate = "";
+    STATE.endDate = "";
+    STATE.rangePreset = "MTD";
     STATE.mf = "ALL";
     STATE.line = "ALL";
     STATE.mpYear = "";
@@ -5817,7 +6790,7 @@ export async function bootDashboardEngine() {
     const targetPeriod = `${yr}-${mo}`;
     setUploadStatusBanner("info", `Creating / opening monthly database for ${formatYMDisplay(targetPeriod)}...`);
     try {
-      const res = await fetch("/api/periods/create", {
+      const res = await apiFetch("/api/periods/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ period: targetPeriod }),
@@ -5949,13 +6922,14 @@ export async function bootDashboardEngine() {
           const kb = (Number(f.size || 0) / 1024).toFixed(1) + " KB";
           const dt = f.modified ? new Date(f.modified).toLocaleString("en-IN") : "--";
           const rel = f.relPath || f.name;
+          const safeRelArg = String(rel).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
           return `
             <tr>
               <td style="font-weight:800;color:var(--blue)">${escHtml(rel)}</td>
               <td class="num">${kb}</td>
               <td>${escHtml(dt)}</td>
               <td class="center">
-                <a class="btn-xs" style="text-decoration:none;display:inline-block;" href="/api/download_input_file?period=${encodeURIComponent(STATE.periodYm)}&path=${encodeURIComponent(rel)}" download>⬇ Download</a>
+                <button class="btn-xs" onclick="downloadInputFileAuth('${safeRelArg}')">⬇ Download</button>
               </td>
             </tr>
           `;
@@ -5969,10 +6943,28 @@ export async function bootDashboardEngine() {
     );
   }
 
+  async function downloadInputFileAuth(relPath: string) {
+    try {
+      const res = await apiFetch(`/api/download_input_file?period=${encodeURIComponent(STATE.periodYm)}&path=${encodeURIComponent(relPath)}`);
+      if (!res.ok) {
+        setUploadStatusBanner("err", `Download failed (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = relPath.split("/").pop() || "input_file.xlsx";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch {
+      setUploadStatusBanner("err", "Network error while downloading file.");
+    }
+  }
+
   async function refreshInputFolderList() {
     const box = document.getElementById("input-folder-files-tbody");
     try {
-      const res = await fetch(`/api/input_files?period=${encodeURIComponent(STATE.periodYm)}`);
+      const res = await apiFetch(`/api/input_files?period=${encodeURIComponent(STATE.periodYm)}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const j = await res.json();
       renderInputFolderStatus(j);
@@ -6026,7 +7018,7 @@ export async function bootDashboardEngine() {
     matchedFiles.forEach((m) => fd.append("files", m.file));
 
     try {
-      const res = await fetch("/api/upload_input_files", {
+      const res = await apiFetch("/api/upload_input_files", {
         method: "POST",
         body: fd,
       });
@@ -6055,8 +7047,10 @@ export async function bootDashboardEngine() {
   }
 
   async function loadAllDataFromServer(targetPeriod?: string) {
+    if (!AUTH_TOKEN) return;
     const reqPeriod = targetPeriod || STATE.periodYm || "2026-12";
-    const res = await fetch(`/api/data?period=${encodeURIComponent(reqPeriod)}`);
+    const res = await apiFetch(`/api/data?period=${encodeURIComponent(reqPeriod)}`);
+    if (!res.ok) return;
     DATA = await res.json();
     if (DATA?.meta?.period_ym) {
       STATE.periodYm = DATA.meta.period_ym;
@@ -6072,22 +7066,2209 @@ export async function bootDashboardEngine() {
     const selTgt = document.getElementById("sel-target-src") as HTMLSelectElement | null;
     if (selTgt) selTgt.value = STATE.targetSrc;
     populateDropdowns();
+    if (CURRENT_USER) {
+      enforceRoleDefaultFilters(CURRENT_USER);
+    }
     renderAll();
 
     const subMeta = document.getElementById("hdr-sub-meta");
-    if (subMeta && DATA?.meta) {
+    if (subMeta && DATA?.meta && ["OPERATION_HEAD", "PLANT_HEAD", "PRODUCTION_PLANNER"].includes(CURRENT_USER?.role || "")) {
       const pLbl = DATA.meta.period_label || formatYMDisplay(STATE.periodYm);
       const missing = DATA.meta.missing_files || [];
       if (missing.length > 0) {
-        subMeta.textContent = `Period: ${pLbl} (Empty DB — Missing: ${missing.join(", ")} • Click "Input Folder & Monthly DB" to upload)`;
-      } else {
+        subMeta.textContent = `Period: ${pLbl} (Missing: ${missing.join(", ")} • Open "Input Folder & Monthly DB" in left sidebar)`;
+      } else if (CURRENT_USER?.role !== "PRODUCTION_PLANNER") {
         subMeta.textContent = `Period: ${pLbl} • Monthly SQLite DB Active • ${DATA.products?.length || 0} Products • Cutoff: ${CAL_MAP[STATE.selectedDate]?.display || STATE.selectedDate || "--"}`;
       }
     }
   }
 
+  // ============================================================================
+  // TAB 9: PRODUCTION PLANNER VIEW (MANUAL SHIFT INPUT + DIRECT EXCEL UPLOAD)
+  // ============================================================================
+  let PLANNER_VISIBLE_ROWS: any[] = [];
+  let TL_VISIBLE_ROWS: any[] = [];
+
+  function applyFreshPayload(payload: any) {
+    if (!payload) return;
+    DATA = payload;
+    if (DATA?.meta?.period_ym) STATE.periodYm = DATA.meta.period_ym;
+    if (Array.isArray(DATA?.meta?.periods)) populatePeriodSelectors(DATA.meta.periods);
+    DEV_LIST = Array.isArray(DATA.deviations) ? [...DATA.deviations] : [];
+    CALLOUT_NOTES = Array.isArray(DATA.callouts) ? [...DATA.callouts] : [];
+    MANPOWER_ACTIONS = DATA.manpower_actions || {};
+    populateDropdowns();
+    renderAll();
+  }
+
+  function setRoleBanner(elId: string, kind: "ok" | "err" | "info" | "", htmlMsg: string) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    if (!kind) {
+      el.className = "role-status-banner";
+      el.innerHTML = "";
+      return;
+    }
+    el.className = `role-status-banner ${kind}`;
+    el.innerHTML = htmlMsg;
+  }
+
+  function onPlannerFilterChange() {
+    const selDate = document.getElementById("sel-pl-date") as HTMLSelectElement | null;
+    const selMf = document.getElementById("sel-pl-mf") as HTMLSelectElement | null;
+    if (selDate && selDate.value) STATE.plannerDate = selDate.value;
+    if (selMf) STATE.plannerMf = selMf.value || "ALL";
+    setRoleBanner("pl-status-msg", "", "");
+    renderPlannerTab();
+  }
+
+  function togglePlannerAddForm() {
+    const box = document.getElementById("pl-add-row-box");
+    if (!box) return;
+    box.classList.toggle("open");
+    if (box.classList.contains("open") && STATE.plannerMf && STATE.plannerMf !== "ALL") {
+      const addMf = document.getElementById("pl-add-mf") as HTMLSelectElement | null;
+      if (addMf) addMf.value = STATE.plannerMf;
+    }
+  }
+
+  function onPlannerPartPresetChange() {
+    const sel = document.getElementById("pl-add-preset") as HTMLSelectElement | null;
+    if (!sel || !sel.value) return;
+    try {
+      const obj = JSON.parse(sel.value);
+      const mfEl = document.getElementById("pl-add-mf") as HTMLSelectElement | null;
+      const lnEl = document.getElementById("pl-add-line") as HTMLInputElement | null;
+      const ptEl = document.getElementById("pl-add-part") as HTMLInputElement | null;
+      const nmEl = document.getElementById("pl-add-name") as HTMLInputElement | null;
+      if (mfEl && obj.mf) mfEl.value = obj.mf;
+      if (lnEl) lnEl.value = obj.line || obj.mf || "";
+      if (ptEl) ptEl.value = obj.part || "";
+      if (nmEl) nmEl.value = obj.name || "";
+    } catch {
+      /* ignore malformed option */
+    }
+  }
+
+  function updatePlannerSummaryLive() {
+    let totA = 0;
+    let totB = 0;
+    let totC = 0;
+    const mfSet = new Set<string>();
+    PLANNER_VISIBLE_ROWS.forEach((r, idx) => {
+      const a = Math.max(0, Number((document.getElementById(`pl-a-${idx}`) as HTMLInputElement | null)?.value ?? r.shift_a) || 0);
+      const b = Math.max(0, Number((document.getElementById(`pl-b-${idx}`) as HTMLInputElement | null)?.value ?? r.shift_b) || 0);
+      const c = Math.max(0, Number((document.getElementById(`pl-c-${idx}`) as HTMLInputElement | null)?.value ?? r.shift_c) || 0);
+      const rowTot = a + b + c;
+      totA += a;
+      totB += b;
+      totC += c;
+      if (rowTot > 0 && r.mf) mfSet.add(r.mf);
+      const totCell = document.getElementById(`pl-tot-${idx}`);
+      if (totCell) totCell.textContent = fmtQty(rowTot);
+    });
+    const grand = totA + totB + totC;
+    const dateLbl = CAL_MAP[STATE.plannerDate]?.display || STATE.plannerDate || "--";
+
+    const setTxt = (id: string, v: string) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt("pl-kpi-date-pill", dateLbl);
+    setTxt("pl-kpi-sh-a", fmtQty(totA));
+    setTxt("pl-kpi-sh-b", fmtQty(totB));
+    setTxt("pl-kpi-sh-c", fmtQty(totC));
+    setTxt("pl-kpi-total", fmtQty(grand));
+    setTxt("pl-kpi-sh-a-pct", grand > 0 ? `${((totA / grand) * 100).toFixed(1)}%` : "0%");
+    setTxt("pl-kpi-sh-b-pct", grand > 0 ? `${((totB / grand) * 100).toFixed(1)}%` : "0%");
+    setTxt("pl-kpi-sh-c-pct", grand > 0 ? `${((totC / grand) * 100).toFixed(1)}%` : "0%");
+    setTxt("pl-kpi-cnt-pill", `${PLANNER_VISIBLE_ROWS.length} Products`);
+    setTxt("pl-kpi-mfs", mfSet.size ? Array.from(mfSet).join(", ") : "None");
+
+    const tf = document.getElementById("tf-planner");
+    if (tf) {
+      tf.innerHTML = `<tr>
+        <td colspan="4">TOTAL (${PLANNER_VISIBLE_ROWS.length} Products • ${escHtml(dateLbl)})</td>
+        <td class="num">${fmtQty(totA)}</td>
+        <td class="num">${fmtQty(totB)}</td>
+        <td class="num">${fmtQty(totC)}</td>
+        <td class="num" style="color:var(--blue);">${fmtQty(grand)}</td>
+        <td colspan="3"></td>
+      </tr>`;
+    }
+  }
+
+  function onPlannerInputChange(_idx: number) {
+    updatePlannerSummaryLive();
+  }
+
+  function renderPlannerTab() {
+    if (!DATA) return;
+    const tb = document.getElementById("tb-planner");
+    if (!tb) return;
+
+    const selDate = document.getElementById("sel-pl-date") as HTMLSelectElement | null;
+    if (selDate && STATE.plannerDate) selDate.value = STATE.plannerDate;
+    const selMf = document.getElementById("sel-pl-mf") as HTMLSelectElement | null;
+    if (selMf) selMf.value = STATE.plannerMf || "ALL";
+
+    const q = ((document.getElementById("inp-pl-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const allRows: any[] = Array.isArray(DATA.planner_rows) ? DATA.planner_rows : [];
+
+    // Reference Month Plan lookup by Part
+    const monthPlanByPart: Record<string, number> = {};
+    (DATA.products || []).forEach((p: any) => {
+      monthPlanByPart[String(p.part || "").trim()] = Number(p.tot_month_plan_q || 0);
+    });
+
+    const filtered = allRows.filter((r: any) => {
+      if (STATE.plannerDate && r.date !== STATE.plannerDate) return false;
+      if (STATE.plannerMf && STATE.plannerMf !== "ALL") {
+        if (normalizeMFShortJS(r.mf) !== normalizeMFShortJS(STATE.plannerMf)) return false;
+      }
+      if (q) {
+        const hay = `${r.mf} ${r.line} ${r.part} ${r.name}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    PLANNER_VISIBLE_ROWS = filtered;
+
+    const dateLbl = CAL_MAP[STATE.plannerDate]?.display || STATE.plannerDate || "--";
+    const titleEl = document.getElementById("pl-table-title");
+    if (titleEl) {
+      titleEl.textContent = `Daily Shift-Level Production Plan — ${dateLbl} (${STATE.plannerMf === "ALL" ? "All Mini Factories" : STATE.plannerMf})`;
+    }
+
+    if (filtered.length === 0) {
+      tb.innerHTML = `<tr><td colspan="11" class="center" style="padding:20px;color:var(--text-muted);">
+        No production plan entries scheduled for <strong>${escHtml(dateLbl)}</strong> (${escHtml(STATE.plannerMf)}).
+        Click <strong>+ Add Product Plan Row</strong> to input manually or <strong>Upload Production Plan.xlsx</strong> above.
+      </td></tr>`;
+      updatePlannerSummaryLive();
+      return;
+    }
+
+    tb.innerHTML = filtered.map((r: any, idx: number) => {
+      const mRef = monthPlanByPart[String(r.part || "").trim()] || 0;
+      const srcCls = String(r.source || "EXCEL").toUpperCase() === "MANUAL" ? "manual" : "excel";
+      const srcLbl = srcCls === "manual" ? "MANUAL" : "EXCEL";
+      const dayTot = Number(r.shift_a || 0) + Number(r.shift_b || 0) + Number(r.shift_c || 0);
+      return `<tr>
+        <td><strong>${escHtml(r.mf)}</strong></td>
+        <td>${escHtml(r.line || r.mf)}</td>
+        <td><code>${escHtml(r.part)}</code></td>
+        <td class="wrap-cell">${escHtml(r.name || r.part)}</td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-a-${idx}" value="${Number(r.shift_a || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-b-${idx}" value="${Number(r.shift_b || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-c-${idx}" value="${Number(r.shift_c || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
+        <td class="num"><strong id="pl-tot-${idx}" style="color:var(--blue);">${fmtQty(dayTot)}</strong></td>
+        <td class="num" style="color:var(--text-muted);">${mRef > 0 ? fmtQty(mRef) : "--"}</td>
+        <td class="center"><span class="src-badge ${srcCls}">${srcLbl}</span></td>
+        <td class="center" style="white-space:nowrap;">
+          <button class="btn-edit" onclick="saveSinglePlannerRow(${idx})" title="Save this row">Save</button>
+          <button class="btn-xs" style="color:var(--red);border-color:var(--red);margin-left:3px;" onclick="deletePlannerRow(${idx})" title="Remove row from date plan">✕</button>
+        </td>
+      </tr>`;
+    }).join("");
+
+    updatePlannerSummaryLive();
+  }
+
+  async function saveSinglePlannerRow(idx: number) {
+    const r = PLANNER_VISIBLE_ROWS[idx];
+    if (!r) return;
+    const sA = Math.max(0, Number((document.getElementById(`pl-a-${idx}`) as HTMLInputElement | null)?.value) || 0);
+    const sB = Math.max(0, Number((document.getElementById(`pl-b-${idx}`) as HTMLInputElement | null)?.value) || 0);
+    const sC = Math.max(0, Number((document.getElementById(`pl-c-${idx}`) as HTMLInputElement | null)?.value) || 0);
+    await persistPlannerRows([{
+      date: r.date,
+      mf: r.mf,
+      line: r.line || r.mf,
+      part: r.part,
+      name: r.name || r.part,
+      shift_a: sA,
+      shift_b: sB,
+      shift_c: sC,
+      total_qty: sA + sB + sC,
+    }], `Saved shift plan for ${r.part} (${r.mf}).`);
+  }
+
+  async function saveAllPlannerRows() {
+    if (!PLANNER_VISIBLE_ROWS.length) {
+      setRoleBanner("pl-status-msg", "err", "No visible plan rows to save. Add a row or upload Production Plan.xlsx first.");
+      return;
+    }
+    const rows = PLANNER_VISIBLE_ROWS.map((r, idx) => {
+      const sA = Math.max(0, Number((document.getElementById(`pl-a-${idx}`) as HTMLInputElement | null)?.value) || 0);
+      const sB = Math.max(0, Number((document.getElementById(`pl-b-${idx}`) as HTMLInputElement | null)?.value) || 0);
+      const sC = Math.max(0, Number((document.getElementById(`pl-c-${idx}`) as HTMLInputElement | null)?.value) || 0);
+      return {
+        date: r.date,
+        mf: r.mf,
+        line: r.line || r.mf,
+        part: r.part,
+        name: r.name || r.part,
+        shift_a: sA,
+        shift_b: sB,
+        shift_c: sC,
+        total_qty: sA + sB + sC,
+      };
+    });
+    await persistPlannerRows(rows, `Saved ${rows.length} shift-level plan row(s) to ${formatYMDisplay(STATE.periodYm)} database & synced Production Plan.xlsx.`);
+  }
+
+  async function addPlannerManualRow() {
+    const mf = ((document.getElementById("pl-add-mf") as HTMLSelectElement | null)?.value || "MF1").trim();
+    const line = ((document.getElementById("pl-add-line") as HTMLInputElement | null)?.value || mf).trim();
+    const part = ((document.getElementById("pl-add-part") as HTMLInputElement | null)?.value || "").trim();
+    const name = ((document.getElementById("pl-add-name") as HTMLInputElement | null)?.value || part).trim();
+    const sA = Math.max(0, Number((document.getElementById("pl-add-a") as HTMLInputElement | null)?.value) || 0);
+    const sB = Math.max(0, Number((document.getElementById("pl-add-b") as HTMLInputElement | null)?.value) || 0);
+    const sC = Math.max(0, Number((document.getElementById("pl-add-c") as HTMLInputElement | null)?.value) || 0);
+
+    if (!STATE.plannerDate) {
+      setRoleBanner("pl-status-msg", "err", "Please select a Plan Date first.");
+      return;
+    }
+    if (!part) {
+      setRoleBanner("pl-status-msg", "err", "Please enter or select a Product Number.");
+      return;
+    }
+
+    const ok = await persistPlannerRows([{
+      date: STATE.plannerDate,
+      mf,
+      line,
+      part,
+      name,
+      shift_a: sA,
+      shift_b: sB,
+      shift_c: sC,
+      total_qty: sA + sB + sC,
+    }], `Added manual shift plan for ${part} (${mf}) on ${CAL_MAP[STATE.plannerDate]?.display || STATE.plannerDate}: Shift A=${sA}, B=${sB}, C=${sC}.`);
+
+    if (ok) {
+      ["pl-add-part", "pl-add-name", "pl-add-line"].forEach(id => {
+        const el = document.getElementById(id) as HTMLInputElement | null;
+        if (el) el.value = "";
+      });
+      ["pl-add-a", "pl-add-b", "pl-add-c"].forEach(id => {
+        const el = document.getElementById(id) as HTMLInputElement | null;
+        if (el) el.value = "0";
+      });
+      const selPre = document.getElementById("pl-add-preset") as HTMLSelectElement | null;
+      if (selPre) selPre.value = "";
+      document.getElementById("pl-add-row-box")?.classList.remove("open");
+    }
+  }
+
+  async function persistPlannerRows(rows: any[], successMsg: string): Promise<boolean> {
+    setRoleBanner("pl-status-msg", "info", "⏳ Saving shift-level production plan to monthly SQLite DB & recalculating dashboard...");
+    try {
+      const res = await apiFetch("/api/planner/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period: STATE.periodYm, rows }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        setRoleBanner("pl-status-msg", "ok", `✔ ${escHtml(successMsg)}`);
+        return true;
+      }
+      setRoleBanner("pl-status-msg", "err", `Save failed: ${escHtml(j.error || "Unexpected server error")}`);
+      return false;
+    } catch (e: any) {
+      setRoleBanner("pl-status-msg", "err", `Network error while saving plan: ${escHtml(e?.message || "Connection failed")}`);
+      return false;
+    }
+  }
+
+  async function deletePlannerRow(idx: number) {
+    const r = PLANNER_VISIBLE_ROWS[idx];
+    if (!r) return;
+    setRoleBanner("pl-status-msg", "info", `⏳ Removing ${escHtml(r.part)} (${escHtml(r.mf)}) from ${escHtml(r.date)} plan...`);
+    try {
+      const res = await apiFetch("/api/planner/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period: STATE.periodYm, date: r.date, mf: r.mf, part: r.part }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        setRoleBanner("pl-status-msg", "ok", `✔ Removed ${escHtml(r.part)} (${escHtml(r.mf)}) from ${escHtml(r.date)} plan.`);
+      } else {
+        setRoleBanner("pl-status-msg", "err", `Delete failed: ${escHtml(j.error || "Unexpected error")}`);
+      }
+    } catch (e: any) {
+      setRoleBanner("pl-status-msg", "err", `Network error while deleting row: ${escHtml(e?.message || "Connection failed")}`);
+    }
+  }
+
+  function triggerPlannerExcelUpload() {
+    const inp = document.getElementById("inp-pl-upload-xlsx") as HTMLInputElement | null;
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
+  }
+
+  async function handlePlannerExcelUpload(fileList: FileList | null) {
+    if (!fileList || !fileList.length) return;
+    const file = fileList[0];
+    setRoleBanner("pl-status-msg", "info", `⏳ Uploading & importing <strong>${escHtml(file.name)}</strong> into ${escHtml(formatYMDisplay(STATE.periodYm))}...`);
+    const fd = new FormData();
+    fd.append("period", STATE.periodYm);
+    fd.append("file", file);
+    try {
+      const res = await apiFetch("/api/planner/upload", { method: "POST", body: fd });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        setRoleBanner("pl-status-msg", "ok", `✔ Imported <strong>${Number(j.imported_count || 0)}</strong> shift-level plan rows from <strong>${escHtml(j.file_name || file.name)}</strong> into ${escHtml(formatYMDisplay(STATE.periodYm))}.`);
+      } else {
+        setRoleBanner("pl-status-msg", "err", `Upload failed: ${escHtml(j.error || "Invalid Production Plan file")}`);
+      }
+    } catch (e: any) {
+      setRoleBanner("pl-status-msg", "err", `Upload error: ${escHtml(e?.message || "Connection failed")}`);
+    }
+  }
+
+  // ============================================================================
+  // TAB 10: TEAM LEADER SHIFT PRODUCTION ENTRY VIEW
+  // ============================================================================
+  // ============================================================================
+  // TAB 10: TEAM LEADER SHIFT PRODUCTION ENTRY VIEW (STRICT MF & SHIFT SCOPED)
+  // ============================================================================
+  function onTLFilterChange() {
+    const selDate = document.getElementById("sel-tl-date") as HTMLSelectElement | null;
+    const selMf = document.getElementById("sel-tl-mf") as HTMLSelectElement | null;
+    if (selDate && selDate.value) STATE.tlDate = selDate.value;
+    if (CURRENT_USER?.role === "TEAM_LEADER") {
+      STATE.tlMf = CURRENT_USER.assigned_mf;
+    } else if (selMf) {
+      STATE.tlMf = selMf.value || "ALL";
+    }
+    setRoleBanner("tl-status-msg", "", "");
+    renderTeamLeaderTab();
+  }
+
+  function onTLNameInput(val: string) {
+    if (CURRENT_USER?.role === "TEAM_LEADER") return;
+    STATE.tlName = String(val || "").trim();
+  }
+
+  function setTLShift(shift: "A" | "B" | "C") {
+    if ((CURRENT_USER?.role === "TEAM_LEADER" || CURRENT_USER?.role === "SHIFT_SUPERVISOR") && CURRENT_USER.assigned_shift !== "ALL") {
+      shift = CURRENT_USER.assigned_shift as "A" | "B" | "C";
+    }
+    STATE.tlShift = shift;
+    (["A", "B", "C"] as const).forEach((s) => {
+      document.getElementById(`btn-tl-shift-${s}`)?.classList.toggle("active", s === shift);
+    });
+    setRoleBanner("tl-status-msg", "", "");
+    renderTeamLeaderTab();
+  }
+
+  function updateTLSummaryLive() {
+    let totPlan = 0;
+    let totAct = 0;
+    let totScrap = 0;
+    let totDt = 0;
+    let loggedCnt = 0;
+
+    TL_VISIBLE_ROWS.forEach((row, idx) => {
+      const plan = Number(row.plan_qty || 0);
+      const actInp = document.getElementById(`tl-act-${idx}`) as HTMLInputElement | null;
+      const scrapInp = document.getElementById(`tl-scrap-${idx}`) as HTMLInputElement | null;
+      const dtInp = document.getElementById(`tl-dt-${idx}`) as HTMLInputElement | null;
+
+      const rawAct = actInp ? actInp.value.trim() : "";
+      const hasVal = rawAct !== "";
+      const act = hasVal ? Math.max(0, Number(rawAct) || 0) : 0;
+      const scrap = Math.max(0, Number(scrapInp?.value) || 0);
+      const dt = Math.max(0, Number(dtInp?.value) || 0);
+
+      if (hasVal || row.is_saved) loggedCnt++;
+      totPlan += plan;
+      totAct += act;
+      totScrap += scrap;
+      totDt += dt;
+
+      const variance = act - plan;
+      const ach = plan > 0 ? (act / plan) * 100 : (act > 0 ? 100 : 0);
+
+      const varCell = document.getElementById(`tl-var-${idx}`);
+      if (varCell) {
+        varCell.textContent = (variance >= 0 ? "+" : "") + fmtQty(variance);
+        varCell.style.color = variance >= 0 ? "var(--green)" : "var(--red)";
+      }
+      const achCell = document.getElementById(`tl-ach-${idx}`);
+      if (achCell) {
+        const badgeCls = getPlanActualBadgeClass(act, plan);
+        achCell.innerHTML = `<span class="pill ${badgeCls}">${ach.toFixed(1)}%</span>`;
+      }
+    });
+
+    const totVar = totAct - totPlan;
+    const totAch = totPlan > 0 ? (totAct / totPlan) * 100 : (totAct > 0 ? 100 : 0);
+    const dateLbl = CAL_MAP[STATE.tlDate]?.display || STATE.tlDate || "--";
+
+    const setTxt = (id: string, v: string) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt("tl-kpi-shift-pill", `Shift ${STATE.tlShift}`);
+    setTxt("tl-kpi-plan", fmtQty(totPlan));
+    setTxt("tl-kpi-scope", `${dateLbl} • ${STATE.tlMf}`);
+    setTxt("tl-kpi-actual", fmtQty(totAct));
+    setTxt("tl-kpi-logged", `${loggedCnt} / ${TL_VISIBLE_ROWS.length}`);
+    setTxt("tl-kpi-var", (totVar >= 0 ? "+" : "") + fmtQty(totVar));
+    const varEl = document.getElementById("tl-kpi-var");
+    if (varEl) varEl.style.color = totVar >= 0 ? "var(--green)" : "var(--red)";
+    setTxt("tl-kpi-var-lbl", totVar >= 0 ? "On / Ahead of Plan" : "Shortfall vs Plan");
+    setTxt("tl-kpi-ach", `${totAch.toFixed(1)}%`);
+    setTxt("tl-kpi-loss", `${fmtQty(totScrap)} pcs`);
+    setTxt("tl-kpi-dt", `${fmtQty(totDt)} mins`);
+
+    const tf = document.getElementById("tf-tl-entry");
+    if (tf) {
+      tf.innerHTML = `<tr>
+        <td colspan="4">SHIFT ${escHtml(STATE.tlShift)} TOTAL (${TL_VISIBLE_ROWS.length} Products)</td>
+        <td class="num">${fmtQty(totPlan)}</td>
+        <td class="num" style="color:var(--purple);">${fmtQty(totAct)}</td>
+        <td class="num" style="color:${totVar >= 0 ? "var(--green)" : "var(--red)"};">${(totVar >= 0 ? "+" : "") + fmtQty(totVar)}</td>
+        <td class="num">${totAch.toFixed(1)}%</td>
+        <td class="num">${fmtQty(totScrap)}</td>
+        <td class="num">${fmtQty(totDt)}</td>
+        <td colspan="3"></td>
+      </tr>`;
+    }
+  }
+
+  function onTLInputChange(_idx: number) {
+    updateTLSummaryLive();
+  }
+
+  function fillTLActualsFromPlan() {
+    let filled = 0;
+    TL_VISIBLE_ROWS.forEach((row, idx) => {
+      const inp = document.getElementById(`tl-act-${idx}`) as HTMLInputElement | null;
+      if (inp && !inp.disabled && inp.value.trim() === "" && Number(row.plan_qty || 0) > 0) {
+        inp.value = String(Math.round(Number(row.plan_qty || 0)));
+        filled++;
+      }
+    });
+    updateTLSummaryLive();
+    if (filled > 0) {
+      setRoleBanner("tl-status-msg", "info", `Pre-filled ${filled} empty shift actual input(s) from Shift ${escHtml(STATE.tlShift)} plan. Adjust any figures and click <strong>Save Shift Actuals</strong>.`);
+    }
+  }
+
+  function getPlantTodayStr(): string {
+    return String(DATA?.meta?.server_today || new Date().toISOString().slice(0, 10));
+  }
+
+  function isTLDateEditableForCurrentUser(dateStr: string): boolean {
+    if (!CURRENT_USER) return false;
+    if (CURRENT_USER.role === "SHIFT_SUPERVISOR") return false;
+    if (CURRENT_USER.role === "TEAM_LEADER") {
+      return Boolean(dateStr) && dateStr === getPlantTodayStr();
+    }
+    return ["PLANT_HEAD", "OPERATION_HEAD"].includes(CURRENT_USER.role);
+  }
+
+  function setTLHistoryMode(mode: "ALL" | "TODAY") {
+    TL_HISTORY_MODE = mode;
+    document.getElementById("btn-tl-hist-all")?.classList.toggle("active", mode === "ALL");
+    document.getElementById("btn-tl-hist-today")?.classList.toggle("active", mode === "TODAY");
+    renderTeamLeaderTab();
+  }
+
+  function setTLReconMode(mode: "ALL" | "DAY") {
+    TL_RECON_MODE = mode;
+    document.getElementById("btn-tl-recon-all")?.classList.toggle("active", mode === "ALL");
+    document.getElementById("btn-tl-recon-day")?.classList.toggle("active", mode === "DAY");
+    renderTeamLeaderTab();
+  }
+
+  function jumpToTLEditDate(dateStr: string) {
+    if (!dateStr) return;
+    STATE.tlDate = dateStr;
+    const selDate = document.getElementById("sel-tl-date") as HTMLSelectElement | null;
+    if (selDate) selDate.value = dateStr;
+    renderTeamLeaderTab();
+    document.getElementById("pnl-tl-entry")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function populateTLUnplannedPresets() {
+    const sel = document.getElementById("tl-unp-preset") as HTMLSelectElement | null;
+    if (!sel || !DATA) return;
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "-- Select catalog part or type custom below --";
+    sel.appendChild(defOpt);
+    const products: any[] = Array.isArray(DATA.products) ? DATA.products : [];
+    const seen = new Set<string>();
+    products
+      .filter((p: any) => {
+        if (!p.part) return false;
+        if (STATE.tlMf && STATE.tlMf !== "ALL" && normalizeMFShortJS(p.mf) !== normalizeMFShortJS(STATE.tlMf)) return false;
+        return true;
+      })
+      .forEach((p: any) => {
+        const part = String(p.part).trim();
+        if (seen.has(part)) return;
+        seen.add(part);
+        const opt = document.createElement("option");
+        opt.value = part;
+        opt.dataset.name = String(p.name || part);
+        opt.dataset.line = String(p.line || p.mf || "");
+        opt.textContent = `${part} — ${p.name || part} (${p.mf || ""})`;
+        sel.appendChild(opt);
+      });
+    if (prev && seen.has(prev)) sel.value = prev;
+  }
+
+  function toggleTLUnplannedForm(force?: boolean) {
+    const box = document.getElementById("tl-unplanned-box");
+    if (!box) return;
+    if (!isTLDateEditableForCurrentUser(STATE.tlDate)) {
+      box.style.display = "none";
+      setRoleBanner("tl-status-msg", "err", `Same-day edit policy: Additional parts can only be added for Today (${escHtml(getPlantTodayStr())}).`);
+      return;
+    }
+    const nextShow = typeof force === "boolean" ? force : box.style.display === "none";
+    box.style.display = nextShow ? "block" : "none";
+    if (nextShow) {
+      populateTLUnplannedPresets();
+      const lineEl = document.getElementById("tl-unp-line") as HTMLInputElement | null;
+      if (lineEl && !lineEl.value) lineEl.value = STATE.tlMf && STATE.tlMf !== "ALL" ? STATE.tlMf : "MF1";
+    }
+  }
+
+  function onTLUnplannedPresetChange() {
+    const sel = document.getElementById("tl-unp-preset") as HTMLSelectElement | null;
+    if (!sel) return;
+    const opt = sel.options[sel.selectedIndex];
+    const partEl = document.getElementById("tl-unp-part") as HTMLInputElement | null;
+    const nameEl = document.getElementById("tl-unp-name") as HTMLInputElement | null;
+    const lineEl = document.getElementById("tl-unp-line") as HTMLInputElement | null;
+    if (sel.value) {
+      if (partEl) partEl.value = sel.value;
+      if (nameEl) nameEl.value = opt?.dataset?.name || sel.value;
+      if (lineEl && opt?.dataset?.line) lineEl.value = opt.dataset.line;
+    }
+  }
+
+  async function saveUnplannedTLPart() {
+    if (!isTLDateEditableForCurrentUser(STATE.tlDate)) {
+      setRoleBanner("tl-status-msg", "err", `Same-day edit policy: Additional parts can only be logged for Today (${escHtml(getPlantTodayStr())}).`);
+      return;
+    }
+    const getVal = (id: string) => ((document.getElementById(id) as HTMLInputElement | null)?.value || "").trim();
+    const part = getVal("tl-unp-part");
+    const name = getVal("tl-unp-name") || part;
+    const mf = (CURRENT_USER?.role === "TEAM_LEADER" ? CURRENT_USER.assigned_mf : (STATE.tlMf !== "ALL" ? STATE.tlMf : "MF1"));
+    const line = getVal("tl-unp-line") || mf;
+    const rawQty = getVal("tl-unp-qty");
+    const actual_qty = Math.max(0, Number(rawQty) || 0);
+    const scrap_qty = Math.max(0, Number(getVal("tl-unp-scrap")) || 0);
+    const downtime_mins = Math.max(0, Number(getVal("tl-unp-dt")) || 0);
+    const remarks = getVal("tl-unp-rem") || "Additional / Unplanned part produced";
+    const shift = (CURRENT_USER?.role === "TEAM_LEADER" ? CURRENT_USER.assigned_shift : STATE.tlShift) || "A";
+    const team_leader = CURRENT_USER?.role === "TEAM_LEADER" ? CURRENT_USER.full_name : (STATE.tlName || CURRENT_USER?.full_name || "Team Leader");
+
+    if (!part) {
+      setRoleBanner("tl-status-msg", "err", "Enter a Part Number for the additional / unplanned production entry.");
+      return;
+    }
+    if (rawQty === "" || actual_qty <= 0) {
+      setRoleBanner("tl-status-msg", "err", "Enter Actual Produced Qty (> 0) for the additional part.");
+      return;
+    }
+
+    setRoleBanner("tl-status-msg", "info", `⏳ Saving additional part <strong>${escHtml(part)}</strong> for Shift ${escHtml(shift)}...`);
+    try {
+      const res = await apiFetch("/api/team_leader/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          entries: [{
+            date: STATE.tlDate,
+            mf,
+            line,
+            part,
+            name,
+            shift,
+            plan_qty: 0,
+            actual_qty,
+            scrap_qty,
+            downtime_mins,
+            team_leader,
+            remarks,
+            is_unplanned: true,
+          }],
+        }),
+      });
+      const rawText = await res.text();
+      let j: any = { ok: false, error: `HTTP ${res.status}` };
+      try { j = JSON.parse(rawText); } catch { /* ignore */ }
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        ["tl-unp-part", "tl-unp-name", "tl-unp-qty", "tl-unp-rem"].forEach((id) => {
+          const el = document.getElementById(id) as HTMLInputElement | null;
+          if (el) el.value = "";
+        });
+        const selPre = document.getElementById("tl-unp-preset") as HTMLSelectElement | null;
+        if (selPre) selPre.value = "";
+        toggleTLUnplannedForm(false);
+        setRoleBanner("tl-status-msg", "ok", `✔ Saved additional part <strong>${escHtml(part)}</strong> (${fmtQty(actual_qty)} pcs) &amp; submitted for Shift Supervisor verification.`);
+      } else {
+        setRoleBanner("tl-status-msg", "err", `Save failed: ${escHtml(j.error || "Unable to save unplanned part.")}`);
+      }
+    } catch (e: any) {
+      setRoleBanner("tl-status-msg", "err", `Network error while saving additional part: ${escHtml(e?.message || "Connection failed")}`);
+    }
+  }
+
+  function renderReconciliationTableInto(
+    tbodyId: string,
+    tfootId: string,
+    rows: any[],
+    emptyColspan: number,
+    emptyMsg: string
+  ) {
+    const tb = document.getElementById(tbodyId);
+    const tf = document.getElementById(tfootId);
+    if (!tb) return;
+    if (!rows.length) {
+      tb.innerHTML = `<tr><td colspan="${emptyColspan}" class="center" style="padding:16px;color:var(--text-muted);">${escHtml(emptyMsg)}</td></tr>`;
+      if (tf) tf.innerHTML = "";
+      return;
+    }
+
+    let sumPlan = 0, sumA = 0, sumB = 0, sumC = 0, sumTl = 0, sumSap = 0, sumEff = 0;
+    tb.innerHTML = rows.slice(0, 350).map((r: any) => {
+      const dayPlan = Number(r.day_plan_q || 0);
+      const tlA = Number(r.tl_a || 0);
+      const tlB = Number(r.tl_b || 0);
+      const tlC = Number(r.tl_c || 0);
+      const tlDay = Number(r.tl_day_q || 0);
+      const sapQ = Number(r.sap_mb51_q || 0);
+      const delta = Number(r.sap_vs_tl_delta ?? (sapQ - tlDay));
+      const effQ = Number(r.effective_act_q ?? (sapQ > 0 ? sapQ : tlDay));
+      const src = String(r.actual_source || (sapQ > 0 ? "SAP_MB51" : (tlDay > 0 ? "TL_PENDING_SAP" : "NONE")));
+
+      sumPlan += dayPlan; sumA += tlA; sumB += tlB; sumC += tlC;
+      sumTl += tlDay; sumSap += sapQ; sumEff += effQ;
+
+      const deltaColor = delta === 0 ? "var(--text-muted)" : (delta > 0 ? "var(--green)" : "var(--red)");
+      const srcBadge = src === "SAP_MB51"
+        ? `<span class="pill green" style="font-size:8.5px;margin-left:4px;">SAP</span>`
+        : (src === "TL_PENDING_SAP"
+          ? `<span class="pill purple" style="font-size:8.5px;margin-left:4px;">TL</span>`
+          : "");
+      const unpBadge = r.is_unplanned ? ` <span class="pill amber" style="font-size:8.5px;">Unplanned</span>` : "";
+
+      return `<tr>
+        <td style="white-space:nowrap;">${escHtml(r.date)}</td>
+        <td><strong>${escHtml(r.mf)}</strong></td>
+        <td><code>${escHtml(r.part)}</code>${unpBadge}</td>
+        <td class="wrap-cell">${escHtml(r.name || r.part)}</td>
+        <td class="num"><strong>${fmtQty(dayPlan)}</strong></td>
+        <td class="num">${fmtQty(tlA)}</td>
+        <td class="num">${fmtQty(tlB)}</td>
+        <td class="num">${fmtQty(tlC)}</td>
+        <td class="num"><strong style="color:var(--purple);">${fmtQty(tlDay)}</strong></td>
+        <td class="num"><strong style="color:var(--cyan);">${fmtQty(sapQ)}</strong></td>
+        <td class="num" style="color:${deltaColor};font-weight:800;">${(delta > 0 ? "+" : "") + fmtQty(delta)}</td>
+        <td class="num"><strong>${fmtQty(effQ)}</strong>${srcBadge}</td>
+      </tr>`;
+    }).join("");
+
+    if (tf) {
+      const totDelta = sumSap - sumTl;
+      tf.innerHTML = `<tr>
+        <td colspan="4">DAY RECONCILIATION TOTAL (${rows.length} Row${rows.length === 1 ? "" : "s"})</td>
+        <td class="num">${fmtQty(sumPlan)}</td>
+        <td class="num">${fmtQty(sumA)}</td>
+        <td class="num">${fmtQty(sumB)}</td>
+        <td class="num">${fmtQty(sumC)}</td>
+        <td class="num" style="color:var(--purple);">${fmtQty(sumTl)}</td>
+        <td class="num" style="color:var(--cyan);">${fmtQty(sumSap)}</td>
+        <td class="num" style="color:${totDelta >= 0 ? "var(--green)" : "var(--red)"};">${(totDelta > 0 ? "+" : "") + fmtQty(totDelta)}</td>
+        <td class="num">${fmtQty(sumEff)}</td>
+      </tr>`;
+    }
+  }
+
+  function renderTeamLeaderTab() {
+    if (!DATA) return;
+    const tb = document.getElementById("tb-tl-entry");
+    const tbRoll = document.getElementById("tb-tl-rollup");
+    const tb4m = document.getElementById("tb-tl-4m");
+    if (!tb || !tbRoll) return;
+
+    // Enforce locked scope for Team Leader (MF from user, Shift from login session)
+    if (CURRENT_USER?.role === "TEAM_LEADER") {
+      STATE.tlMf = CURRENT_USER.assigned_mf;
+      STATE.tlShift = CURRENT_USER.assigned_shift;
+      STATE.tlName = CURRENT_USER.full_name;
+    }
+
+    const todayIso = getPlantTodayStr();
+    const canEditSelectedDate = isTLDateEditableForCurrentUser(STATE.tlDate);
+
+    const selDate = document.getElementById("sel-tl-date") as HTMLSelectElement | null;
+    if (selDate && STATE.tlDate) selDate.value = STATE.tlDate;
+    const selMf = document.getElementById("sel-tl-mf") as HTMLSelectElement | null;
+    if (selMf) {
+      selMf.value = STATE.tlMf || "ALL";
+      selMf.disabled = CURRENT_USER?.role === "TEAM_LEADER";
+    }
+    const inpName = document.getElementById("inp-tl-name") as HTMLInputElement | null;
+    if (inpName) {
+      inpName.value = STATE.tlName || CURRENT_USER?.full_name || "";
+      inpName.readOnly = CURRENT_USER?.role === "TEAM_LEADER";
+    }
+    (["A", "B", "C"] as const).forEach((s) => {
+      const btn = document.getElementById(`btn-tl-shift-${s}`) as HTMLButtonElement | null;
+      if (!btn) return;
+      btn.classList.toggle("active", s === STATE.tlShift);
+      const lockedShift = CURRENT_USER?.role === "TEAM_LEADER" && CURRENT_USER.assigned_shift !== "ALL";
+      btn.disabled = Boolean(lockedShift && s !== CURRENT_USER.assigned_shift);
+      btn.style.opacity = btn.disabled ? "0.4" : "1";
+    });
+
+    // Same-day lock badge & button states
+    const lockBadge = document.getElementById("tl-date-lock-badge");
+    if (lockBadge) {
+      if (canEditSelectedDate) {
+        lockBadge.className = "pill green";
+        lockBadge.textContent = STATE.tlDate === todayIso
+          ? `Editable Today (${todayIso})`
+          : `Admin Editable (${STATE.tlDate})`;
+      } else {
+        lockBadge.className = "pill red";
+        lockBadge.textContent = `🔒 Read-Only (${STATE.tlDate} ≠ Today ${todayIso})`;
+      }
+    }
+    const btnSave = document.getElementById("btn-tl-save") as HTMLButtonElement | null;
+    if (btnSave) {
+      btnSave.disabled = !canEditSelectedDate;
+      btnSave.style.opacity = canEditSelectedDate ? "1" : "0.45";
+    }
+    const btnPrefill = document.getElementById("btn-tl-prefill") as HTMLButtonElement | null;
+    if (btnPrefill) {
+      btnPrefill.disabled = !canEditSelectedDate;
+      btnPrefill.style.opacity = canEditSelectedDate ? "1" : "0.45";
+    }
+    const btnUnp = document.getElementById("btn-tl-unplanned") as HTMLButtonElement | null;
+    if (btnUnp) {
+      btnUnp.disabled = !canEditSelectedDate;
+      btnUnp.style.opacity = canEditSelectedDate ? "1" : "0.45";
+    }
+    if (!canEditSelectedDate) {
+      const unpBox = document.getElementById("tl-unplanned-box");
+      if (unpBox) unpBox.style.display = "none";
+    }
+
+    const q = ((document.getElementById("inp-tl-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const shift: "A" | "B" | "C" = STATE.tlShift || "A";
+    const shiftKey = shift === "A" ? "shift_a" : shift === "B" ? "shift_b" : "shift_c";
+
+    const allPlanRows: any[] = Array.isArray(DATA.planner_rows) ? DATA.planner_rows : [];
+    const savedActualsList: any[] = Array.isArray(DATA.team_leader_actuals) ? DATA.team_leader_actuals : [];
+    const savedMap: Record<string, any> = {};
+    savedActualsList.forEach((e: any) => {
+      savedMap[`${e.date}::${normalizeMFShortJS(e.mf)}::${String(e.part || "").trim()}::${String(e.shift || "").toUpperCase()}`] = e;
+    });
+
+    // Count logged 4M issues per part for this MF/Shift
+    const devCountByPart: Record<string, number> = {};
+    DEV_LIST.forEach((d: any) => {
+      if (STATE.tlMf !== "ALL" && normalizeMFShortJS(d["Mini Factory"]) !== normalizeMFShortJS(STATE.tlMf)) return;
+      if (d.Shift && d.Shift !== "ALL" && String(d.Shift).toUpperCase() !== shift) return;
+      const pk = `${normalizeMFShortJS(d["Mini Factory"])}::${String(d["Product Number"] || "").trim()}`;
+      devCountByPart[pk] = (devCountByPart[pk] || 0) + 1;
+    });
+
+    const dayPlans = allPlanRows.filter((r: any) => {
+      if (STATE.tlDate && r.date !== STATE.tlDate) return false;
+      if (STATE.tlMf && STATE.tlMf !== "ALL") {
+        if (normalizeMFShortJS(r.mf) !== normalizeMFShortJS(STATE.tlMf)) return false;
+      }
+      if (q) {
+        const hay = `${r.mf} ${r.line} ${r.part} ${r.name}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const dateLbl = CAL_MAP[STATE.tlDate]?.display || STATE.tlDate || "--";
+    const entryTitle = document.getElementById("tl-entry-title");
+    if (entryTitle) {
+      entryTitle.textContent = `Shift ${shift} Production Entry — ${dateLbl} (${STATE.tlMf === "ALL" ? "All Mini Factories" : STATE.tlMf})${canEditSelectedDate ? "" : " [Read-Only Past/Other Date]"}`;
+    }
+
+    const tlEditableSet = new Set(["", "PENDING_SUPERVISOR", "RETURNED_TO_TL", "REJECTED_BY_COORDINATOR"]);
+    const seenPlanKeys = new Set<string>();
+    const shiftRows: any[] = dayPlans.map((r: any) => {
+      const k = `${r.date}::${normalizeMFShortJS(r.mf)}::${String(r.part || "").trim()}::${shift}`;
+      seenPlanKeys.add(k);
+      const saved = savedMap[k];
+      const wfStatus = saved ? String(saved.workflow_status || "PENDING_SUPERVISOR") : "";
+      const reviewerNote = saved
+        ? [
+            saved.supervisor_remark ? `Sup: ${saved.supervisor_remark}` : "",
+            saved.coordinator_remark ? `Coord: ${saved.coordinator_remark}` : "",
+            saved.mf_manager_remark ? `MFM: ${saved.mf_manager_remark}` : "",
+          ].filter(Boolean).join(" | ")
+        : "";
+      return {
+        date: r.date,
+        mf: r.mf,
+        line: r.line || r.mf,
+        part: r.part,
+        name: r.name || r.part,
+        shift,
+        plan_qty: Number(r[shiftKey] || 0),
+        actual_qty: saved ? Number(saved.actual_qty || 0) : null,
+        scrap_qty: saved ? Number(saved.scrap_qty || 0) : 0,
+        downtime_mins: saved ? Number(saved.downtime_mins || 0) : 0,
+        team_leader: saved ? String(saved.team_leader || "") : "",
+        remarks: saved ? String(saved.remarks || "") : "",
+        updated_at: saved ? String(saved.updated_at || "") : "",
+        workflow_status: wfStatus,
+        reviewer_note: reviewerNote,
+        is_saved: Boolean(saved),
+        is_unplanned: Boolean(saved?.is_unplanned),
+        tl_locked: !canEditSelectedDate || (CURRENT_USER?.role === "TEAM_LEADER" && Boolean(saved) && !tlEditableSet.has(wfStatus)),
+      };
+    });
+
+    // Also include saved additional / unplanned parts for this (date, mf, shift)
+    savedActualsList.forEach((e: any) => {
+      if (e.date !== STATE.tlDate) return;
+      if (String(e.shift || "").toUpperCase() !== shift) return;
+      if (STATE.tlMf !== "ALL" && normalizeMFShortJS(e.mf) !== normalizeMFShortJS(STATE.tlMf)) return;
+      const k = `${e.date}::${normalizeMFShortJS(e.mf)}::${String(e.part || "").trim()}::${shift}`;
+      if (seenPlanKeys.has(k)) return;
+      if (q) {
+        const hay = `${e.mf} ${e.line || ""} ${e.part} ${e.name || ""}`.toLowerCase();
+        if (!hay.includes(q)) return;
+      }
+      const wfStatus = String(e.workflow_status || "PENDING_SUPERVISOR");
+      const reviewerNote = [
+        e.supervisor_remark ? `Sup: ${e.supervisor_remark}` : "",
+        e.coordinator_remark ? `Coord: ${e.coordinator_remark}` : "",
+        e.mf_manager_remark ? `MFM: ${e.mf_manager_remark}` : "",
+      ].filter(Boolean).join(" | ");
+      shiftRows.push({
+        date: e.date,
+        mf: e.mf,
+        line: e.line || e.mf,
+        part: e.part,
+        name: e.name || e.part,
+        shift,
+        plan_qty: Number(e.plan_qty || 0),
+        actual_qty: Number(e.actual_qty || 0),
+        scrap_qty: Number(e.scrap_qty || 0),
+        downtime_mins: Number(e.downtime_mins || 0),
+        team_leader: String(e.team_leader || ""),
+        remarks: String(e.remarks || ""),
+        updated_at: String(e.updated_at || ""),
+        workflow_status: wfStatus,
+        reviewer_note: reviewerNote,
+        is_saved: true,
+        is_unplanned: true,
+        tl_locked: !canEditSelectedDate || (CURRENT_USER?.role === "TEAM_LEADER" && !tlEditableSet.has(wfStatus)),
+      });
+    });
+
+    TL_VISIBLE_ROWS = shiftRows;
+
+    if (shiftRows.length === 0) {
+      tb.innerHTML = `<tr><td colspan="13" class="center" style="padding:20px;color:var(--text-muted);">
+        No shift plan scheduled for <strong>${escHtml(dateLbl)}</strong> (${escHtml(STATE.tlMf)}).${canEditSelectedDate ? ` Click <strong>+ Add Additional Part</strong> above to log unplanned production.` : ""}
+      </td></tr>`;
+    } else {
+      tb.innerHTML = shiftRows.map((row: any, idx: number) => {
+        const actDisplay = row.is_saved ? String(row.actual_qty) : "";
+        const actNum = row.is_saved ? Number(row.actual_qty || 0) : 0;
+        const variance = actNum - row.plan_qty;
+        const ach = row.plan_qty > 0 ? (actNum / row.plan_qty) * 100 : (actNum > 0 ? 100 : 0);
+        const badgeCls = getPlanActualBadgeClass(actNum, row.plan_qty);
+        const disAttr = row.tl_locked ? "disabled" : "";
+        const pk = `${normalizeMFShortJS(row.mf)}::${String(row.part || "").trim()}`;
+        const devCnt = devCountByPart[pk] || 0;
+        const unpBadge = row.is_unplanned ? ` <span class="pill amber" style="font-size:8.5px;">Unplanned</span>` : "";
+        const wfHtml = row.is_saved
+          ? `${wfStatusBadgeHtml(row.workflow_status)}${row.reviewer_note ? `<div style="font-size:9px;color:var(--text-muted);margin-top:2px;">${escHtml(row.reviewer_note)}</div>` : ""}`
+          : `<span style="color:var(--text-muted);font-size:10px;">Not Submitted</span>`;
+        return `<tr>
+          <td><strong>${escHtml(row.mf)}</strong></td>
+          <td>${escHtml(row.line)}</td>
+          <td><code>${escHtml(row.part)}</code>${unpBadge}</td>
+          <td class="wrap-cell">${escHtml(row.name)}</td>
+          <td class="num"><strong>${fmtQty(row.plan_qty)}</strong></td>
+          <td class="num"><input type="number" min="0" step="1" class="inline-num-inp actual-inp" id="tl-act-${idx}" placeholder="0" value="${escHtml(actDisplay)}" ${disAttr} oninput="onTLInputChange(${idx})" /></td>
+          <td class="num"><strong id="tl-var-${idx}" style="color:${variance >= 0 ? "var(--green)" : "var(--red)"};">${(variance >= 0 ? "+" : "") + fmtQty(variance)}</strong></td>
+          <td class="num" id="tl-ach-${idx}"><span class="pill ${badgeCls}">${ach.toFixed(1)}%</span></td>
+          <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" style="width:64px;" id="tl-scrap-${idx}" value="${Number(row.scrap_qty || 0)}" ${disAttr} oninput="onTLInputChange(${idx})" /></td>
+          <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" style="width:64px;" id="tl-dt-${idx}" value="${Number(row.downtime_mins || 0)}" ${disAttr} oninput="onTLInputChange(${idx})" /></td>
+          <td><input type="text" class="inline-txt-inp" id="tl-rem-${idx}" placeholder="Reason / breakdown / note..." value="${escHtml(row.remarks)}" ${disAttr} /></td>
+          <td class="center">
+            <button class="btn-log" onclick="openTLRow4MModal(${idx})" title="Log 4M Issue (same as 4M & Escalation)">+ 4M${devCnt > 0 ? ` (${devCnt})` : ""}</button>
+          </td>
+          <td class="center">${wfHtml}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    updateTLSummaryLive();
+
+    // Render Saved Shift Entries History Table (Past Dates & Today)
+    const tbHist = document.getElementById("tb-tl-history");
+    if (tbHist) {
+      const histRows = savedActualsList
+        .filter((e: any) => {
+          if (STATE.tlMf !== "ALL" && normalizeMFShortJS(e.mf) !== normalizeMFShortJS(STATE.tlMf)) return false;
+          if (TL_HISTORY_MODE === "TODAY" && e.date !== todayIso) return false;
+          if (q) {
+            const hay = `${e.date} ${e.mf} ${e.part} ${e.name || ""} ${e.remarks || ""}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")) || String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+
+      const histTitle = document.getElementById("tl-history-title");
+      if (histTitle) {
+        histTitle.textContent = `Saved Shift Entries History — ${TL_HISTORY_MODE === "TODAY" ? `Today (${todayIso})` : "Past Dates & Today"} (${histRows.length} Entry${histRows.length === 1 ? "" : "ies"})`;
+      }
+      if (!histRows.length) {
+        tbHist.innerHTML = `<tr><td colspan="13" class="center" style="padding:14px;color:var(--text-muted);">No saved shift entries yet${TL_HISTORY_MODE === "TODAY" ? ` for Today (${escHtml(todayIso)})` : ""}. Save entries above to populate this table.</td></tr>`;
+      } else {
+        tbHist.innerHTML = histRows.map((e: any) => {
+          const variance = Number(e.actual_qty || 0) - Number(e.plan_qty || 0);
+          const wfSt = String(e.workflow_status || "PENDING_SUPERVISOR");
+          const canEditRow = isTLDateEditableForCurrentUser(e.date) && (CURRENT_USER?.role !== "TEAM_LEADER" || (tlEditableSet.has(wfSt) && String(e.shift || "").toUpperCase() === shift));
+          const updatedLbl = e.updated_at ? new Date(e.updated_at).toLocaleString("en-IN") : "--";
+          const typeBadge = e.is_unplanned
+            ? `<span class="pill amber">Unplanned</span>`
+            : `<span class="pill blue">Planned</span>`;
+          const editAction = canEditRow
+            ? `<button class="btn-edit" onclick="jumpToTLEditDate('${escHtml(e.date)}')">✎ Edit</button>`
+            : `<span style="font-size:9.5px;color:var(--text-muted);" title="Only same-day entries can be edited">🔒 Locked</span>`;
+          return `<tr>
+            <td style="white-space:nowrap;"><strong>${escHtml(e.date)}</strong>${e.date === todayIso ? ` <span class="pill green" style="font-size:8.5px;">Today</span>` : ""}</td>
+            <td><strong>${escHtml(e.mf)}</strong> <span class="pill purple">Shift ${escHtml(e.shift)}</span></td>
+            <td class="center">${typeBadge}</td>
+            <td><code>${escHtml(e.part)}</code></td>
+            <td class="wrap-cell">${escHtml(e.name || e.part)}</td>
+            <td class="num">${fmtQty(e.plan_qty)}</td>
+            <td class="num"><strong style="color:var(--purple);">${fmtQty(e.actual_qty)}</strong></td>
+            <td class="num" style="color:${variance >= 0 ? "var(--green)" : "var(--red)"};font-weight:800;">${(variance >= 0 ? "+" : "") + fmtQty(variance)}</td>
+            <td class="num">${fmtQty(e.scrap_qty || 0)} / ${fmtQty(e.downtime_mins || 0)}m</td>
+            <td class="wrap-cell">${escHtml(e.remarks || "--")}</td>
+            <td class="center">${wfStatusBadgeHtml(wfSt)}</td>
+            <td style="white-space:nowrap;font-size:9.5px;">${escHtml(updatedLbl)}</td>
+            <td class="center">${editAction}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+
+    // Render Day-Level 3-Shift Consolidated Rollup vs SAP MB51 Reconciliation (Visible to ALL roles incl. TL)
+    const reconAll: any[] = Array.isArray(DATA.daily_reconciliation) ? DATA.daily_reconciliation : [];
+    const reconFiltered = reconAll.filter((r: any) => {
+      if (STATE.tlMf !== "ALL" && normalizeMFShortJS(r.mf) !== normalizeMFShortJS(STATE.tlMf)) return false;
+      if (TL_RECON_MODE === "DAY" && STATE.tlDate && r.date !== STATE.tlDate) return false;
+      if (TL_RECON_MODE === "ALL" && r.date > todayIso) return false;
+      if (q) {
+        const hay = `${r.date} ${r.mf} ${r.part} ${r.name || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const rollTitle = document.getElementById("tl-rollup-title");
+    if (rollTitle) {
+      rollTitle.textContent = `Day-Level TL Cumulated (A+B+C) vs. SAP Posted (MB51) — ${TL_RECON_MODE === "DAY" ? dateLbl : "Past & Today"} (${reconFiltered.length} Rows)`;
+    }
+    renderReconciliationTableInto(
+      "tb-tl-rollup",
+      "tf-tl-rollup",
+      reconFiltered,
+      12,
+      `No day-level TL or SAP MB51 reconciliation rows for ${TL_RECON_MODE === "DAY" ? dateLbl : "Past & Today"}.`
+    );
+
+    // Render Shift 4M Issues table in Team Leader view
+    if (tb4m) {
+      const scopedDevs = DEV_LIST.filter((d: any) => {
+        if (STATE.tlMf !== "ALL" && normalizeMFShortJS(d["Mini Factory"]) !== normalizeMFShortJS(STATE.tlMf)) return false;
+        if (CURRENT_USER?.role === "TEAM_LEADER" && CURRENT_USER.assigned_shift !== "ALL") {
+          if (d.Shift && d.Shift !== "ALL" && String(d.Shift).toUpperCase() !== shift) return false;
+        }
+        return true;
+      });
+      const title4m = document.getElementById("tl-4m-title");
+      if (title4m) {
+        title4m.textContent = `Logged 4M Issues & Escalation Status — ${STATE.tlMf === "ALL" ? "All MFs" : STATE.tlMf} / Shift ${shift} (${scopedDevs.length})`;
+      }
+      if (!scopedDevs.length) {
+        tb4m.innerHTML = `<tr><td colspan="10" class="center" style="padding:14px;color:var(--text-muted);">No 4M issues logged yet for ${escHtml(STATE.tlMf)} Shift ${escHtml(shift)}. Click <strong>+ 4M</strong> on any product row or <strong>+ Add Common 4M Issue</strong> above.</td></tr>`;
+      } else {
+        tb4m.innerHTML = scopedDevs.map((d: any) => {
+          const remarksTrail = [
+            d.Supervisor_Remark ? `Sup: ${d.Supervisor_Remark}` : "",
+            d.Coordinator_Remark ? `Coord (${d.Coordinator_Decision || ""}): ${d.Coordinator_Remark}` : "",
+            d.MF_Manager_Remark ? `MFM: ${d.MF_Manager_Remark}` : "",
+            d.Plant_Head_Remark ? `PH: ${d.Plant_Head_Remark}` : "",
+            d.Op_Head_Remark ? `OH: ${d.Op_Head_Remark}` : "",
+          ].filter(Boolean).join(" • ") || "--";
+          return `<tr>
+            <td><strong>${escHtml(d["Mini Factory"])}</strong> <span class="pill purple">Shift ${escHtml(d.Shift || "ALL")}</span></td>
+            <td><code>${escHtml(d["Product Number"])}</code><div style="font-size:9.5px;color:var(--text-muted);">${escHtml(d["Product Name"])}</div></td>
+            <td class="center"><span class="m4-badge m4-${escHtml(d["4M Category"])}">${escHtml(d["4M Category"])}</span></td>
+            <td class="wrap-cell">${escHtml(d.Issues)}</td>
+            <td class="wrap-cell">${escHtml(d["Action Taken"])}</td>
+            <td class="center"><span class="${d.Recoverable === "Yes" ? "rec-yes" : "rec-no"}">${escHtml(d.Recoverable || "Yes")}</span></td>
+            <td class="center">${d.Escalation && d.Escalation !== "None" ? `<span class="esc-badge">${escHtml(d.Escalation)}</span>` : `<span class="esc-none">None</span>`}</td>
+            <td class="center">${wfStatusBadgeHtml(d.Workflow_Status || "PENDING_SUPERVISOR")}</td>
+            <td class="wrap-cell" style="font-size:9.5px;">${escHtml(remarksTrail)}</td>
+            <td class="center"><button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">Edit</button></td>
+          </tr>`;
+        }).join("");
+      }
+    }
+
+    // Render Shift Entry Edit & Audit Log table
+    const tbTlAudit = document.getElementById("tb-tl-audit");
+    if (tbTlAudit) {
+      const logs: any[] = (Array.isArray(DATA.workflow_audit_log) ? DATA.workflow_audit_log : []).filter((lg: any) => {
+        if (lg.item_type !== "SHIFT_ACTUAL") return false;
+        if (STATE.tlMf !== "ALL" && normalizeMFShortJS(lg.mf) !== normalizeMFShortJS(STATE.tlMf)) return false;
+        return true;
+      });
+      if (!logs.length) {
+        tbTlAudit.innerHTML = `<tr><td colspan="7" class="center" style="padding:14px;color:var(--text-muted);">No shift entry edits or approvals recorded yet.</td></tr>`;
+      } else {
+        tbTlAudit.innerHTML = logs.slice(0, 60).map((lg: any) => {
+          const ts = lg.created_at ? new Date(lg.created_at).toLocaleString("en-IN") : "--";
+          return `<tr>
+            <td style="white-space:nowrap;font-size:9.5px;">${escHtml(ts)}</td>
+            <td><strong>${escHtml(lg.mf)}</strong> / Shift ${escHtml(lg.shift || "ALL")}</td>
+            <td><code>${escHtml(lg.part || "ALL")}</code></td>
+            <td><strong>${escHtml(lg.action)}</strong></td>
+            <td style="font-size:9.5px;">${escHtml(lg.from_status || "NEW")} → <strong>${escHtml(lg.to_status)}</strong></td>
+            <td>${escHtml(lg.actor_name)} <span style="font-size:9px;color:var(--text-muted);">(${escHtml(lg.actor_role)})</span></td>
+            <td class="wrap-cell">${escHtml(lg.remark || "--")}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+  }
+
+  async function saveTeamLeaderShiftActuals() {
+    if (!isTLDateEditableForCurrentUser(STATE.tlDate)) {
+      setRoleBanner("tl-status-msg", "err", `Same-day edit policy: You can only save or edit entries for Today (${escHtml(getPlantTodayStr())}). Past dates are read-only.`);
+      return;
+    }
+    if (!TL_VISIBLE_ROWS.length) {
+      setRoleBanner("tl-status-msg", "err", "No planned or additional products for this Date / Mini Factory / Shift.");
+      return;
+    }
+    const tlName = (CURRENT_USER?.role === "TEAM_LEADER"
+      ? CURRENT_USER.full_name
+      : ((document.getElementById("inp-tl-name") as HTMLInputElement | null)?.value || CURRENT_USER?.full_name || "Team Leader")).trim();
+    STATE.tlName = tlName;
+
+    const entries: any[] = [];
+    TL_VISIBLE_ROWS.forEach((row, idx) => {
+      if (row.tl_locked) return;
+      const rawAct = ((document.getElementById(`tl-act-${idx}`) as HTMLInputElement | null)?.value || "").trim();
+      const scrap = Math.max(0, Number((document.getElementById(`tl-scrap-${idx}`) as HTMLInputElement | null)?.value) || 0);
+      const dt = Math.max(0, Number((document.getElementById(`tl-dt-${idx}`) as HTMLInputElement | null)?.value) || 0);
+      const rem = ((document.getElementById(`tl-rem-${idx}`) as HTMLInputElement | null)?.value || "").trim();
+      if (rawAct === "" && !row.is_saved && scrap === 0 && dt === 0 && !rem) return;
+      entries.push({
+        date: row.date,
+        mf: row.mf,
+        line: row.line,
+        part: row.part,
+        name: row.name,
+        shift: row.shift,
+        plan_qty: row.plan_qty,
+        actual_qty: Math.max(0, Number(rawAct) || 0),
+        scrap_qty: scrap,
+        downtime_mins: dt,
+        team_leader: tlName,
+        remarks: rem,
+        is_unplanned: Boolean(row.is_unplanned),
+      });
+    });
+
+    if (!entries.length) {
+      setRoleBanner("tl-status-msg", "err", "Enter at least one editable Actual Produced figure before saving.");
+      return;
+    }
+
+    setRoleBanner("tl-status-msg", "info", `⏳ Saving ${entries.length} Shift ${escHtml(STATE.tlShift)} production entry(s) & routing to Shift Supervisor...`);
+    try {
+      const res = await apiFetch("/api/team_leader/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period: STATE.periodYm, entries }),
+      });
+      const rawText = await res.text();
+      let j: any = { ok: false, error: `HTTP ${res.status}` };
+      try { j = JSON.parse(rawText); } catch { /* ignore */ }
+      if (res.ok && j.ok) {
+        if (j.payload) applyFreshPayload(j.payload);
+        const lockNote = Number(j.skipped_locked || 0) > 0 ? ` (${j.skipped_locked} already-verified row(s) kept locked)` : "";
+        setRoleBanner(
+          "tl-status-msg",
+          "ok",
+          `✔ Saved <strong>${Number(j.saved_count || entries.length)}</strong> Shift ${escHtml(STATE.tlShift)} figure(s) by <strong>${escHtml(tlName)}</strong> &amp; logged to history${escHtml(lockNote)}.`
+        );
+      } else {
+        setRoleBanner("tl-status-msg", "err", `Save failed: ${escHtml(j.error || "Unexpected server error")}`);
+      }
+    } catch (e: any) {
+      setRoleBanner("tl-status-msg", "err", `Network error while saving shift actuals: ${escHtml(e?.message || "Connection failed")}`);
+    }
+  }
+
+  // ============================================================================
+  // TAB 11: 6-STAGE APPROVAL & ESCALATION HUB (SHIFT SUPERVISOR VERIFY-ONLY + MULTI-CHECK BULK)
+  // TL -> Shift Supervisor -> Production Coordinator -> MF Manager -> Plant Head -> Op Head
+  // ============================================================================
+  function setWorkflowFilterMode(mode: "MINE" | "ALL") {
+    WF_FILTER_MODE = mode;
+    document.getElementById("btn-wf-mine")?.classList.toggle("active", mode === "MINE");
+    document.getElementById("btn-wf-all")?.classList.toggle("active", mode === "ALL");
+    renderWorkflowTab();
+  }
+
+  function setWorkflowDateMode(mode: "ALL" | "TODAY") {
+    WF_DATE_MODE = mode;
+    document.getElementById("btn-wf-date-all")?.classList.toggle("active", mode === "ALL");
+    document.getElementById("btn-wf-date-today")?.classList.toggle("active", mode === "TODAY");
+    const selWfDate = document.getElementById("sel-wf-date") as HTMLSelectElement | null;
+    if (selWfDate) selWfDate.value = "ALL";
+    renderWorkflowTab();
+  }
+
+  function roleTargetStatus(role: string): string {
+    switch (role) {
+      case "SHIFT_SUPERVISOR": return "PENDING_SUPERVISOR";
+      case "PRODUCTION_COORDINATOR": return "PENDING_COORDINATOR";
+      case "MF_MANAGER": return "PENDING_MF_MANAGER";
+      case "PLANT_HEAD": return "PENDING_PLANT_HEAD";
+      case "OPERATION_HEAD": return "PENDING_OPERATION_HEAD";
+      default: return "";
+    }
+  }
+
+  function getPrimaryBulkActionForRole(role: string): { action: string; label: string } {
+    switch (role) {
+      case "SHIFT_SUPERVISOR": return { action: "VERIFY", label: "✓ Verify Selected" };
+      case "PRODUCTION_COORDINATOR": return { action: "ACCEPT", label: "✓ Accept Selected" };
+      case "MF_MANAGER": return { action: "APPROVE_ESCALATE", label: "✓ Escalate Selected to Plant Head" };
+      case "PLANT_HEAD": return { action: "FINAL_APPROVE", label: "✓ Close Selected" };
+      case "OPERATION_HEAD": return { action: "FINAL_APPROVE", label: "✓ Final Approve Selected" };
+      default: return { action: "VERIFY", label: "✓ Approve Selected" };
+    }
+  }
+
+  function itemInUserWorkflowScope(mf: string, shift: string): boolean {
+    if (!CURRENT_USER) return false;
+    const uMf = CURRENT_USER.assigned_mf || "ALL";
+    const uSh = CURRENT_USER.assigned_shift || "ALL";
+    if (uMf !== "ALL" && normalizeMFShortJS(uMf) !== normalizeMFShortJS(mf)) return false;
+    if (uSh !== "ALL" && shift && shift !== "ALL" && String(uSh).toUpperCase() !== String(shift).toUpperCase()) return false;
+    return true;
+  }
+
+  function toggleAllWorkflowChecks(itemType: "SHIFT_ACTUAL" | "DEVIATION_4M", checked: boolean) {
+    const cls = itemType === "SHIFT_ACTUAL" ? ".wf-chk-shift" : ".wf-chk-4m";
+    document.querySelectorAll<HTMLInputElement>(cls).forEach((chk) => {
+      if (!chk.disabled) chk.checked = checked;
+    });
+    updateBulkWorkflowBar(itemType);
+  }
+
+  function updateBulkWorkflowBar(itemType: "SHIFT_ACTUAL" | "DEVIATION_4M") {
+    const cls = itemType === "SHIFT_ACTUAL" ? ".wf-chk-shift" : ".wf-chk-4m";
+    const barId = itemType === "SHIFT_ACTUAL" ? "wf-bulk-shift-bar" : "wf-bulk-4m-bar";
+    const cntId = itemType === "SHIFT_ACTUAL" ? "wf-bulk-shift-cnt" : "wf-bulk-4m-cnt";
+    const btnId = itemType === "SHIFT_ACTUAL" ? "btn-wf-bulk-shift-ok" : "btn-wf-bulk-4m-ok";
+    const allChkId = itemType === "SHIFT_ACTUAL" ? "chk-wf-shift-all" : "chk-wf-4m-all";
+
+    const boxes = Array.from(document.querySelectorAll<HTMLInputElement>(cls)).filter((b) => !b.disabled);
+    const checked = boxes.filter((b) => b.checked);
+    const bar = document.getElementById(barId);
+    const cntEl = document.getElementById(cntId);
+    const btnEl = document.getElementById(btnId) as HTMLButtonElement | null;
+    const allChk = document.getElementById(allChkId) as HTMLInputElement | null;
+
+    if (allChk) {
+      allChk.disabled = boxes.length === 0;
+      allChk.checked = boxes.length > 0 && checked.length === boxes.length;
+    }
+    if (bar) {
+      bar.style.display = boxes.length > 0 ? "flex" : "none";
+    }
+    if (cntEl) {
+      cntEl.textContent = `${checked.length} of ${boxes.length} selected`;
+    }
+    if (btnEl) {
+      const bulkMeta = getPrimaryBulkActionForRole(CURRENT_USER?.role || "");
+      btnEl.textContent = `${bulkMeta.label}${checked.length > 0 ? ` (${checked.length})` : ""}`;
+      btnEl.disabled = checked.length === 0;
+      btnEl.style.opacity = checked.length > 0 ? "1" : "0.5";
+    }
+  }
+
+  function applyWorkflowResponseToLocalState(j: any) {
+    if (j?.payload) {
+      applyFreshPayload(j.payload);
+      return;
+    }
+    if (!DATA) return;
+    if (Array.isArray(j?.team_leader_actuals)) {
+      DATA.team_leader_actuals = j.team_leader_actuals;
+    }
+    if (Array.isArray(j?.deviations)) {
+      DATA.deviations = j.deviations;
+      DEV_LIST = j.deviations;
+    }
+    if (Array.isArray(j?.workflow_audit_log)) {
+      DATA.workflow_audit_log = j.workflow_audit_log;
+    }
+    renderAll();
+  }
+
+  function renderWorkflowTab() {
+    if (!DATA || !CURRENT_USER || CURRENT_USER.role === "TEAM_LEADER") return;
+
+    const allShifts: any[] = Array.isArray(DATA.team_leader_actuals) ? DATA.team_leader_actuals : [];
+    const allDevs: any[] = Array.isArray(DEV_LIST) ? DEV_LIST : [];
+    const role = CURRENT_USER.role;
+    const targetStage = roleTargetStatus(role);
+    const todayIso = getPlantTodayStr();
+
+    // Sync MF/Shift slicer locks for scoped roles
+    const selWfMf = document.getElementById("sel-wf-mf") as HTMLSelectElement | null;
+    const selWfSh = document.getElementById("sel-wf-shift") as HTMLSelectElement | null;
+    const selWfDate = document.getElementById("sel-wf-date") as HTMLSelectElement | null;
+    if (selWfMf) {
+      if (["PRODUCTION_COORDINATOR", "MF_MANAGER"].includes(role) && CURRENT_USER.assigned_mf !== "ALL") {
+        selWfMf.value = CURRENT_USER.assigned_mf;
+        selWfMf.disabled = true;
+      } else {
+        selWfMf.disabled = false;
+      }
+    }
+    if (selWfSh) {
+      if (role === "SHIFT_SUPERVISOR" && CURRENT_USER.assigned_shift !== "ALL") {
+        selWfSh.value = CURRENT_USER.assigned_shift;
+        selWfSh.disabled = true;
+      } else {
+        selWfSh.disabled = false;
+      }
+    }
+
+    const fltMf = selWfMf?.value || "ALL";
+    const fltSh = selWfSh?.value || "ALL";
+    const fltDate = selWfDate?.value || "ALL";
+
+    // Build SAP MB51 Day Lookup Map from DATA.daily_reconciliation
+    const reconAll: any[] = Array.isArray(DATA.daily_reconciliation) ? DATA.daily_reconciliation : [];
+    const sapDayLookup: Record<string, any> = {};
+    reconAll.forEach((r: any) => {
+      sapDayLookup[`${r.date}::${normalizeMFShortJS(r.mf)}::${String(r.part || "").trim()}`] = r;
+    });
+
+    // Count items across all 6 stages
+    const stageCounts: Record<string, number> = {
+      RETURNED: 0,
+      PENDING_SUPERVISOR: 0,
+      PENDING_COORDINATOR: 0,
+      PENDING_MF_MANAGER: 0,
+      PENDING_PLANT_HEAD: 0,
+      PENDING_OPERATION_HEAD: 0,
+      APPROVED_OPERATION_HEAD: 0,
+    };
+    const bumpStage = (st: string) => {
+      if (st === "RETURNED_TO_TL" || st === "REJECTED_BY_COORDINATOR") stageCounts.RETURNED++;
+      else if (stageCounts[st] !== undefined) stageCounts[st]++;
+    };
+    allShifts.forEach((s: any) => bumpStage(String(s.workflow_status || "PENDING_SUPERVISOR")));
+    allDevs.forEach((d: any) => bumpStage(String(d.Workflow_Status || "PENDING_MF_MANAGER")));
+
+    // Actionable pending count for current user's role badge
+    const actionableShifts = allShifts.filter(
+      (s: any) => String(s.workflow_status || "PENDING_SUPERVISOR") === targetStage && itemInUserWorkflowScope(s.mf, s.shift)
+    );
+    const actionableDevs = allDevs.filter(
+      (d: any) => String(d.Workflow_Status || "PENDING_MF_MANAGER") === targetStage && itemInUserWorkflowScope(d["Mini Factory"], d.Shift || "ALL")
+    );
+    const myPendingTotal = actionableShifts.length + actionableDevs.length;
+
+    const tabBtn = document.getElementById("btn-tab-workflow");
+    if (tabBtn) {
+      const baseWfLbl = getTabLabelForRole("workflow", CURRENT_USER?.role);
+      tabBtn.textContent = myPendingTotal > 0
+        ? `${baseWfLbl} (${myPendingTotal})`
+        : baseWfLbl;
+    }
+
+    // Render 6-stage pipeline stepper
+    const stepper = document.getElementById("wf-pipeline-stepper");
+    if (stepper) {
+      const stages = [
+        { num: "STAGE 1", roleLbl: "Team Leader (MF/Shift)", cnt: stageCounts.RETURNED, sub: "Returned / Rework", active: false },
+        { num: "STAGE 2", roleLbl: "Shift Supervisor (Plant)", cnt: stageCounts.PENDING_SUPERVISOR, sub: "Awaiting Verification", active: role === "SHIFT_SUPERVISOR" },
+        { num: "STAGE 3", roleLbl: "Prod. Coordinator (MF)", cnt: stageCounts.PENDING_COORDINATOR, sub: "Accept / Reject Queue", active: role === "PRODUCTION_COORDINATOR" },
+        { num: "STAGE 4", roleLbl: "MF Manager (4M/Esc)", cnt: stageCounts.PENDING_MF_MANAGER, sub: "4M Root Cause & Recovery", active: role === "MF_MANAGER" },
+        { num: "STAGE 5", roleLbl: "Plant Head", cnt: stageCounts.PENDING_PLANT_HEAD, sub: "Plant Escalation Review", active: role === "PLANT_HEAD" },
+        { num: "STAGE 6", roleLbl: "Operation Head", cnt: stageCounts.PENDING_OPERATION_HEAD, sub: `${stageCounts.APPROVED_OPERATION_HEAD} Final Approved`, active: role === "OPERATION_HEAD" },
+      ];
+      stepper.innerHTML = stages.map((st) => `
+        <div class="wf-step-card ${st.active ? "active-role" : ""}">
+          <div class="wf-step-num">${st.num}</div>
+          <div class="wf-step-role">${st.roleLbl}</div>
+          <div class="wf-step-count">${st.cnt}</div>
+          <div style="font-size:9px;color:var(--text-muted);">${st.sub}</div>
+        </div>
+      `).join("");
+    }
+
+    // Filter Shift Entries (Past & Today or Today Only or specific Date)
+    const filteredShifts = allShifts.filter((s: any) => {
+      if (!itemInUserWorkflowScope(s.mf, s.shift)) return false;
+      if (fltMf !== "ALL" && normalizeMFShortJS(s.mf) !== normalizeMFShortJS(fltMf)) return false;
+      if (fltSh !== "ALL" && String(s.shift || "").toUpperCase() !== fltSh) return false;
+      if (fltDate !== "ALL") {
+        if (s.date !== fltDate) return false;
+      } else if (WF_DATE_MODE === "TODAY") {
+        if (s.date !== todayIso) return false;
+      }
+      if (WF_FILTER_MODE === "MINE" && targetStage) {
+        return String(s.workflow_status || "PENDING_SUPERVISOR") === targetStage;
+      }
+      return true;
+    }).sort((a: any, b: any) => String(b.date || "").localeCompare(String(a.date || "")) || String(a.mf || "").localeCompare(String(b.mf || "")));
+    WF_SHIFT_ROWS = filteredShifts;
+
+    const tbShifts = document.getElementById("tb-wf-shifts");
+    if (tbShifts) {
+      if (!filteredShifts.length) {
+        tbShifts.innerHTML = `<tr><td colspan="13" class="center" style="padding:16px;color:var(--text-muted);">No shift production entries match the active filter (${WF_FILTER_MODE === "MINE" ? "Actionable by Your Role" : "All Stages"} • ${WF_DATE_MODE === "TODAY" ? `Today ${escHtml(todayIso)}` : "Past & Today"}).</td></tr>`;
+      } else {
+        tbShifts.innerHTML = filteredShifts.map((s: any, idx: number) => {
+          const variance = Number(s.actual_qty || 0) - Number(s.plan_qty || 0);
+          const st = String(s.workflow_status || "PENDING_SUPERVISOR");
+          const reconRow = sapDayLookup[`${s.date}::${normalizeMFShortJS(s.mf)}::${String(s.part || "").trim()}`];
+          const sapDayQ = reconRow ? Number(reconRow.sap_mb51_q || 0) : 0;
+          const trail = [
+            s.team_leader ? `TL: ${s.team_leader}` : "",
+            s.supervisor_by ? `Sup: ${s.supervisor_by}${s.supervisor_remark ? ` ("${s.supervisor_remark}")` : ""}` : "",
+            s.coordinator_by ? `Coord [${s.coordinator_decision || ""}]: ${s.coordinator_by}${s.coordinator_remark ? ` ("${s.coordinator_remark}")` : ""}` : "",
+            s.mf_manager_by ? `MFM: ${s.mf_manager_by}${s.mf_manager_remark ? ` ("${s.mf_manager_remark}")` : ""}` : "",
+            s.plant_head_by ? `PH: ${s.plant_head_by}${s.plant_head_remark ? ` ("${s.plant_head_remark}")` : ""}` : "",
+            s.op_head_by ? `OH: ${s.op_head_by}${s.op_head_remark ? ` ("${s.op_head_remark}")` : ""}` : "",
+          ].filter(Boolean).join(" → ") || "--";
+
+          const canAct = st === targetStage || (role === "OPERATION_HEAD" && st !== "APPROVED_OPERATION_HEAD");
+          let actionBtns = `<span style="font-size:10px;color:var(--text-muted);">--</span>`;
+          if (canAct) {
+            if (role === "SHIFT_SUPERVISOR") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'VERIFY')">✓ Verify</button>
+                <button class="btn-xs" style="background:var(--red);color:#fff;border-color:var(--red);margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩ Return</button>`;
+            } else if (role === "PRODUCTION_COORDINATOR") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'ACCEPT')">✓ Accept</button>
+                <button class="btn-xs" style="background:var(--red);color:#fff;border-color:var(--red);margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'REJECT')">✕ Reject</button>`;
+            } else if (role === "MF_MANAGER") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'APPROVE_ESCALATE')">✓ To Plant Head</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩ Return</button>`;
+            } else if (role === "PLANT_HEAD") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'APPROVE_TO_OP_HEAD')">↑ Op Head</button>
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'FINAL_APPROVE')">✓ Close</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩</button>`;
+            } else if (role === "OPERATION_HEAD") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'FINAL_APPROVE')">✓ Final Approve</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩ Return</button>`;
+            }
+          }
+
+          const unpBadge = s.is_unplanned ? ` <span class="pill amber" style="font-size:8.5px;">Unplanned</span>` : "";
+          const chkCell = canAct
+            ? `<input type="checkbox" class="wf-chk-shift" data-key="${escHtml(s.entry_key)}" onchange="updateBulkWorkflowBar('SHIFT_ACTUAL')" />`
+            : `<input type="checkbox" disabled style="opacity:0.25;" />`;
+
+          return `<tr>
+            <td class="center">${chkCell}</td>
+            <td style="white-space:nowrap;">${escHtml(s.date)}${s.date === todayIso ? ` <span class="pill green" style="font-size:8.5px;">Today</span>` : ""}</td>
+            <td><strong>${escHtml(s.mf)}</strong> <span class="pill purple">Shift ${escHtml(s.shift)}</span></td>
+            <td><code>${escHtml(s.part)}</code>${unpBadge}<div style="font-size:9.5px;color:var(--text-muted);">${escHtml(s.name || "")}</div></td>
+            <td class="num">${fmtQty(s.plan_qty)}</td>
+            <td class="num"><strong style="color:var(--purple);">${fmtQty(s.actual_qty)}</strong></td>
+            <td class="num" style="color:${variance >= 0 ? "var(--green)" : "var(--red)"};font-weight:800;">${(variance >= 0 ? "+" : "") + fmtQty(variance)}</td>
+            <td class="num" style="color:var(--cyan);font-weight:700;">${fmtQty(sapDayQ)}</td>
+            <td class="wrap-cell">${escHtml(s.remarks || "--")}</td>
+            <td class="center">${wfStatusBadgeHtml(st)}</td>
+            <td class="wrap-cell" style="font-size:9.5px;">${escHtml(trail)}</td>
+            <td>${canAct ? `<input type="text" class="inline-txt-inp" id="wf-sh-rem-${idx}" placeholder="Add review remark..." />` : "--"}</td>
+            <td class="center" style="white-space:nowrap;">${actionBtns}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+    updateBulkWorkflowBar("SHIFT_ACTUAL");
+
+    // Render Panel B: Day-Level Plan vs TL Cumulated (A+B+C) vs SAP Posted (MB51) Reconciliation
+    const wfReconRows = reconAll.filter((r: any) => {
+      if (CURRENT_USER.assigned_mf !== "ALL" && normalizeMFShortJS(r.mf) !== normalizeMFShortJS(CURRENT_USER.assigned_mf)) return false;
+      if (fltMf !== "ALL" && normalizeMFShortJS(r.mf) !== normalizeMFShortJS(fltMf)) return false;
+      if (fltDate !== "ALL") {
+        if (r.date !== fltDate) return false;
+      } else if (WF_DATE_MODE === "TODAY") {
+        if (r.date !== todayIso) return false;
+      } else {
+        if (r.date > todayIso) return false;
+      }
+      return true;
+    });
+    const wfReconTitle = document.getElementById("wf-recon-title");
+    if (wfReconTitle) {
+      wfReconTitle.textContent = `B. Day-Level Plan vs. TL Cumulated (A+B+C) vs. SAP Posted (MB51) — ${fltDate !== "ALL" ? fltDate : (WF_DATE_MODE === "TODAY" ? `Today (${todayIso})` : "Past & Today")} (${wfReconRows.length} Rows)`;
+    }
+    renderReconciliationTableInto(
+      "tb-wf-recon",
+      "tf-wf-recon",
+      wfReconRows,
+      12,
+      "No day-level Plan / TL / SAP MB51 reconciliation rows match the active filter."
+    );
+
+    // Filter 4M Deviations
+    const filteredDevs = allDevs.filter((d: any) => {
+      if (!itemInUserWorkflowScope(d["Mini Factory"], d.Shift || "ALL")) return false;
+      if (fltMf !== "ALL" && normalizeMFShortJS(d["Mini Factory"]) !== normalizeMFShortJS(fltMf)) return false;
+      if (fltSh !== "ALL" && d.Shift && d.Shift !== "ALL" && String(d.Shift).toUpperCase() !== fltSh) return false;
+      if (WF_FILTER_MODE === "MINE" && targetStage) {
+        return String(d.Workflow_Status || "PENDING_MF_MANAGER") === targetStage;
+      }
+      return true;
+    });
+    WF_4M_ROWS = filteredDevs;
+
+    const tb4m = document.getElementById("tb-wf-4m");
+    if (tb4m) {
+      if (!filteredDevs.length) {
+        tb4m.innerHTML = `<tr><td colspan="12" class="center" style="padding:16px;color:var(--text-muted);">No 4M deviation items match the active filter (${WF_FILTER_MODE === "MINE" ? "Actionable by Your Role" : "All Stages"}).</td></tr>`;
+      } else {
+        tb4m.innerHTML = filteredDevs.map((d: any, idx: number) => {
+          const st = String(d.Workflow_Status || "PENDING_MF_MANAGER");
+          const trail = [
+            d.Created_By ? `By: ${d.Created_By}` : "",
+            d.Supervisor_By ? `Sup: ${d.Supervisor_By}${d.Supervisor_Remark ? ` ("${d.Supervisor_Remark}")` : ""}` : "",
+            d.Coordinator_By ? `Coord [${d.Coordinator_Decision || ""}]: ${d.Coordinator_By}${d.Coordinator_Remark ? ` ("${d.Coordinator_Remark}")` : ""}` : "",
+            d.MF_Manager_By ? `MFM: ${d.MF_Manager_By}${d.MF_Manager_Remark ? ` ("${d.MF_Manager_Remark}")` : ""}` : "",
+            d.Plant_Head_By ? `PH: ${d.Plant_Head_By}${d.Plant_Head_Remark ? ` ("${d.Plant_Head_Remark}")` : ""}` : "",
+            d.Op_Head_By ? `OH: ${d.Op_Head_By}${d.Op_Head_Remark ? ` ("${d.Op_Head_Remark}")` : ""}` : "",
+          ].filter(Boolean).join(" → ") || "--";
+
+          const canAct = st === targetStage || (role === "OPERATION_HEAD" && st !== "APPROVED_OPERATION_HEAD");
+          let actionBtns = `<button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">View / Edit</button>`;
+          if (canAct) {
+            if (role === "SHIFT_SUPERVISOR") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'VERIFY')">✓ Verify</button>
+                <button class="btn-xs" style="background:var(--red);color:#fff;border-color:var(--red);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩ Return</button>`;
+            } else if (role === "PRODUCTION_COORDINATOR") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'ACCEPT')">✓ Accept</button>
+                <button class="btn-xs" style="background:var(--red);color:#fff;border-color:var(--red);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'REJECT')">✕ Reject</button>`;
+            } else if (role === "MF_MANAGER") {
+              actionBtns = `
+                <button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')" title="Edit MF 4M Root Cause, Escalation & Recoverability then escalate">✎ Edit 4M</button>
+                <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'APPROVE_ESCALATE')">✓ Escalate PH</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
+            } else if (role === "PLANT_HEAD") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'APPROVE_TO_OP_HEAD')">↑ Op Head</button>
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'FINAL_APPROVE')">✓ Close</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
+            } else if (role === "OPERATION_HEAD") {
+              actionBtns = `
+                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'FINAL_APPROVE')">✓ Final Approve</button>
+                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
+            }
+          }
+
+          const chkCell = canAct
+            ? `<input type="checkbox" class="wf-chk-4m" data-key="${escHtml(d.Entry_ID)}" onchange="updateBulkWorkflowBar('DEVIATION_4M')" />`
+            : `<input type="checkbox" disabled style="opacity:0.25;" />`;
+
+          return `<tr>
+            <td class="center">${chkCell}</td>
+            <td><strong>${escHtml(d["Mini Factory"])}</strong> <span class="pill purple">Shift ${escHtml(d.Shift || "ALL")}</span></td>
+            <td><code>${escHtml(d["Product Number"])}</code><div style="font-size:9.5px;color:var(--text-muted);">${escHtml(d["Product Name"])}</div></td>
+            <td class="center"><span class="m4-badge m4-${escHtml(d["4M Category"])}">${escHtml(d["4M Category"])}</span></td>
+            <td class="wrap-cell">${escHtml(d.Issues)}</td>
+            <td class="wrap-cell">${escHtml(d["Action Taken"])}</td>
+            <td class="center"><span class="${d.Recoverable === "Yes" ? "rec-yes" : "rec-no"}">${escHtml(d.Recoverable || "Yes")}</span></td>
+            <td class="center">${d.Escalation && d.Escalation !== "None" ? `<span class="esc-badge">${escHtml(d.Escalation)}</span>` : `<span class="esc-none">None</span>`}</td>
+            <td class="center">${wfStatusBadgeHtml(st)}</td>
+            <td class="wrap-cell" style="font-size:9.5px;">${escHtml(trail)}</td>
+            <td>${canAct ? `<input type="text" class="inline-txt-inp" id="wf-4m-rem-${idx}" placeholder="Remark / recoverability..." />` : "--"}</td>
+            <td class="center" style="white-space:nowrap;">${actionBtns}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+    updateBulkWorkflowBar("DEVIATION_4M");
+
+    // Render Audit Trail
+    const tbAudit = document.getElementById("tb-wf-audit");
+    if (tbAudit) {
+      const logs: any[] = Array.isArray(DATA.workflow_audit_log) ? DATA.workflow_audit_log : [];
+      if (!logs.length) {
+        tbAudit.innerHTML = `<tr><td colspan="8" class="center" style="padding:14px;color:var(--text-muted);">No workflow actions recorded yet for this month.</td></tr>`;
+      } else {
+        tbAudit.innerHTML = logs.slice(0, 80).map((lg: any) => {
+          const ts = lg.created_at ? new Date(lg.created_at).toLocaleString("en-IN") : "--";
+          return `<tr>
+            <td style="white-space:nowrap;font-size:9.5px;">${escHtml(ts)}</td>
+            <td><span class="pill blue">${escHtml(lg.item_type)}</span></td>
+            <td><strong>${escHtml(lg.mf)}</strong> / ${escHtml(lg.shift || "ALL")}</td>
+            <td><code>${escHtml(lg.part || "ALL")}</code></td>
+            <td><strong>${escHtml(lg.action)}</strong></td>
+            <td style="font-size:9.5px;">${escHtml(lg.from_status || "NEW")} → <strong>${escHtml(lg.to_status)}</strong></td>
+            <td>${escHtml(lg.actor_name)} <span style="font-size:9px;color:var(--text-muted);">(${escHtml(lg.actor_role)})</span></td>
+            <td class="wrap-cell">${escHtml(lg.remark || "--")}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+  }
+
+  async function submitBulkWorkflowAction(itemType: "SHIFT_ACTUAL" | "DEVIATION_4M", actionKey: string) {
+    const cls = itemType === "SHIFT_ACTUAL" ? ".wf-chk-shift" : ".wf-chk-4m";
+    const remId = itemType === "SHIFT_ACTUAL" ? "inp-wf-bulk-shift-rem" : "inp-wf-bulk-4m-rem";
+    const checked = Array.from(document.querySelectorAll<HTMLInputElement>(cls)).filter((b) => !b.disabled && b.checked);
+    if (!checked.length) {
+      setRoleBanner("wf-status-msg", "err", "Select at least one row before clicking bulk verify/approve.");
+      return;
+    }
+    const resolvedAction = actionKey === "PRIMARY"
+      ? getPrimaryBulkActionForRole(CURRENT_USER?.role || "").action
+      : actionKey;
+    const remark = ((document.getElementById(remId) as HTMLInputElement | null)?.value || "").trim();
+    const items = checked.map((b) => ({
+      item_type: itemType,
+      item_key: b.dataset.key || "",
+    })).filter((x) => x.item_key);
+
+    setRoleBanner("wf-status-msg", "info", `⏳ Applying <strong>${escHtml(resolvedAction)}</strong> to ${items.length} selected row(s)...`);
+    try {
+      const res = await apiFetch("/api/workflow/bulk-action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          action: resolvedAction,
+          remark,
+          items,
+        }),
+      });
+      const rawText = await res.text();
+      let j: any = { ok: false, error: `HTTP ${res.status}` };
+      try { j = JSON.parse(rawText); } catch { /* ignore */ }
+      if (res.ok && j.ok) {
+        const remInp = document.getElementById(remId) as HTMLInputElement | null;
+        if (remInp) remInp.value = "";
+        applyWorkflowResponseToLocalState(j);
+        const failNote = Number(j.failed_count || 0) > 0 ? ` (${j.failed_count} skipped)` : "";
+        setRoleBanner("wf-status-msg", "ok", `✔ Bulk <strong>${escHtml(resolvedAction)}</strong> completed on <strong>${Number(j.updated_count || items.length)}</strong> row(s)${escHtml(failNote)}.`);
+      } else {
+        setRoleBanner("wf-status-msg", "err", `Bulk action failed: ${escHtml(j.error || "Permission denied or invalid state.")}`);
+      }
+    } catch {
+      setRoleBanner("wf-status-msg", "err", "Network error while performing bulk verification.");
+    }
+  }
+
+  async function submitWorkflowAction(itemType: "SHIFT_ACTUAL" | "DEVIATION_4M", idx: number, action: string) {
+    const row = itemType === "SHIFT_ACTUAL" ? WF_SHIFT_ROWS[idx] : WF_4M_ROWS[idx];
+    if (!row) return;
+    const itemKey = itemType === "SHIFT_ACTUAL" ? row.entry_key : row.Entry_ID;
+    const remEl = document.getElementById(itemType === "SHIFT_ACTUAL" ? `wf-sh-rem-${idx}` : `wf-4m-rem-${idx}`) as HTMLInputElement | null;
+    const remark = (remEl?.value || "").trim();
+
+    setRoleBanner("wf-status-msg", "info", `⏳ Applying ${escHtml(action)} on ${escHtml(itemType === "SHIFT_ACTUAL" ? row.part : row["Product Number"])}...`);
+    try {
+      const res = await apiFetch("/api/workflow/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          item_type: itemType,
+          item_key: itemKey,
+          action,
+          remark,
+        }),
+      });
+      const rawText = await res.text();
+      let j: any = { ok: false, error: `Invalid server response (HTTP ${res.status})` };
+      try { j = JSON.parse(rawText); } catch { /* ignore */ }
+      if (res.ok && j.ok) {
+        applyWorkflowResponseToLocalState(j);
+        setRoleBanner("wf-status-msg", "ok", `✔ Action <strong>${escHtml(action)}</strong> saved (${escHtml(j.from_status)} → <strong>${escHtml(j.to_status)}</strong>).`);
+      } else {
+        setRoleBanner("wf-status-msg", "err", `Action failed: ${escHtml(j.error || "Permission denied or invalid state.")}`);
+      }
+    } catch {
+      setRoleBanner("wf-status-msg", "err", "Network error while updating workflow status.");
+    }
+  }
+
+  async function quickCoordinator4MDecision(entryId: string, action: "ACCEPT" | "REJECT") {
+    try {
+      const res = await apiFetch("/api/workflow/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          item_type: "DEVIATION_4M",
+          item_key: entryId,
+          action,
+          remark: action === "ACCEPT" ? "Accepted during Daily Plan vs Actual review" : "Rejected during Daily Plan vs Actual review",
+        }),
+      });
+      const rawText = await res.text();
+      let j: any = { ok: false };
+      try { j = JSON.parse(rawText); } catch { /* ignore */ }
+      if (res.ok && j.ok) {
+        applyWorkflowResponseToLocalState(j);
+      }
+    } catch { /* ignore */ }
+  }
+
+  // ============================================================================
+  // TAB 12: USERS & ROLE CREDENTIAL DIRECTORY (OPERATION HEAD / PLANT HEAD)
+  // ============================================================================
+  function onNewUserRoleChange() {
+    const role = (document.getElementById("usr-new-role") as HTMLSelectElement | null)?.value || "TEAM_LEADER";
+    const mfSel = document.getElementById("usr-new-mf") as HTMLSelectElement | null;
+    const shSel = document.getElementById("usr-new-shift") as HTMLSelectElement | null;
+    if (!mfSel || !shSel) return;
+    // Users are never bound to a fixed shift; shift roles pick their shift dynamically at login.
+    shSel.value = "ALL";
+    shSel.disabled = true;
+    if (role === "TEAM_LEADER" || role === "PRODUCTION_COORDINATOR" || role === "MF_MANAGER") {
+      mfSel.disabled = false;
+      if (mfSel.value === "ALL") mfSel.value = "MF1";
+    } else {
+      // SHIFT_SUPERVISOR, PRODUCTION_PLANNER, PLANT_HEAD, OPERATION_HEAD
+      mfSel.value = "ALL";
+      mfSel.disabled = true;
+    }
+  }
+
+  async function loadUsersDirectory() {
+    if (!CURRENT_USER || !["OPERATION_HEAD", "PLANT_HEAD"].includes(CURRENT_USER.role)) return;
+    try {
+      const res = await apiFetch("/api/users");
+      const j = await res.json().catch(() => ({ ok: false }));
+      if (res.ok && j.ok && Array.isArray(j.users)) {
+        USERS_LIST = j.users;
+        renderUsersTable();
+      }
+    } catch { /* ignore */ }
+  }
+
+  function renderUsersTable() {
+    const tb = document.getElementById("tb-users");
+    if (!tb) return;
+    const q = ((document.getElementById("inp-usr-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const list = USERS_LIST.filter((u: any) => {
+      if (!q) return true;
+      return `${u.username} ${u.full_name} ${u.role_label} ${u.assigned_mf} ${u.assigned_shift}`.toLowerCase().includes(q);
+    });
+    if (!list.length) {
+      tb.innerHTML = `<tr><td colspan="8" class="center" style="padding:14px;color:var(--text-muted);">No matching user accounts.</td></tr>`;
+      return;
+    }
+    tb.innerHTML = list.map((u: any, idx: number) => {
+      const isMe = CURRENT_USER && u.user_id === CURRENT_USER.user_id;
+      const isActive = Boolean(u.is_active);
+      const isShiftRole = u.role === "TEAM_LEADER" || u.role === "SHIFT_SUPERVISOR";
+      const shiftLabel = isShiftRole ? "Chosen at Login" : "All Shifts";
+      return `<tr>
+        <td><code>${escHtml(u.username)}</code></td>
+        <td><strong>${escHtml(u.full_name)}</strong>${isMe ? ` <span class="pill blue">You</span>` : ""}</td>
+        <td>${escHtml(u.role_label)}</td>
+        <td class="center"><span class="pill blue">${escHtml(u.assigned_mf)}</span></td>
+        <td class="center"><span class="pill ${isShiftRole ? "purple" : "cyan"}">${escHtml(shiftLabel)}</span></td>
+        <td class="center"><span class="pill ${isActive ? "green" : "red"}">${isActive ? "Active" : "Disabled"}</span></td>
+        <td><input type="password" class="inline-txt-inp" id="usr-reset-pw-${idx}" placeholder="New password (min 6)" autocomplete="new-password" /></td>
+        <td class="center" style="white-space:nowrap;">
+          <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="resetUserPasswordFromRow('${escHtml(u.user_id)}',${idx})">Reset PW</button>
+          ${!isMe ? `<button class="btn-xs" style="margin-left:4px;" onclick="toggleUserActiveFromRow('${escHtml(u.user_id)}',${isActive ? "false" : "true"})">${isActive ? "Disable" : "Enable"}</button>` : ""}
+        </td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function createUserFromPanel() {
+    const getVal = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value || "";
+    const username = getVal("usr-new-uname").trim();
+    const full_name = getVal("usr-new-name").trim();
+    const role = getVal("usr-new-role");
+    const assigned_mf = getVal("usr-new-mf");
+    const assigned_shift = "ALL";
+    const password = getVal("usr-new-pass");
+
+    if (!username || !full_name || password.length < 6) {
+      setRoleBanner("usr-status-msg", "err", "Enter username, full name, and a password of at least 6 characters.");
+      return;
+    }
+
+    setRoleBanner("usr-status-msg", "info", `⏳ Creating account ${escHtml(username)}...`);
+    try {
+      const res = await apiFetch("/api/users/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, full_name, role, assigned_mf, assigned_shift, password }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (Array.isArray(j.users)) USERS_LIST = j.users;
+        renderUsersTable();
+        ["usr-new-uname", "usr-new-name", "usr-new-pass"].forEach((id) => {
+          const el = document.getElementById(id) as HTMLInputElement | null;
+          if (el) el.value = "";
+        });
+        setRoleBanner("usr-status-msg", "ok", `✔ Created user account <strong>${escHtml(username)}</strong>.`);
+      } else {
+        setRoleBanner("usr-status-msg", "err", escHtml(j.error || "Failed to create user."));
+      }
+    } catch {
+      setRoleBanner("usr-status-msg", "err", "Network error while creating user account.");
+    }
+  }
+
+  async function resetUserPasswordFromRow(userId: string, idx: number) {
+    const inp = document.getElementById(`usr-reset-pw-${idx}`) as HTMLInputElement | null;
+    const new_password = inp?.value || "";
+    if (new_password.length < 6) {
+      setRoleBanner("usr-status-msg", "err", "Enter a new password of at least 6 characters in that row.");
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/users/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: userId, new_password }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (Array.isArray(j.users)) USERS_LIST = j.users;
+        renderUsersTable();
+        setRoleBanner("usr-status-msg", "ok", "✔ Password updated successfully.");
+      } else {
+        setRoleBanner("usr-status-msg", "err", escHtml(j.error || "Password update failed."));
+      }
+    } catch {
+      setRoleBanner("usr-status-msg", "err", "Network error while updating password.");
+    }
+  }
+
+  async function toggleUserActiveFromRow(userId: string, nextActive: boolean) {
+    try {
+      const res = await apiFetch("/api/users/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: userId, is_active: nextActive }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok) {
+        if (Array.isArray(j.users)) USERS_LIST = j.users;
+        renderUsersTable();
+        setRoleBanner("usr-status-msg", "ok", `✔ Account status updated (${nextActive ? "Active" : "Disabled"}).`);
+      } else {
+        setRoleBanner("usr-status-msg", "err", escHtml(j.error || "Status update failed."));
+      }
+    } catch {
+      setRoleBanner("usr-status-msg", "err", "Network error while updating account status.");
+    }
+  }
+
+  // ============================================================================
+  // AUTHENTICATION GATE & STRICT ROLE ACCESS CONTROL
+  // ============================================================================
+  function toggleBootDirPassBox() {
+    const chk = document.getElementById("boot-seed-roles") as HTMLInputElement | null;
+    const wrap = document.getElementById("boot-dir-pass-wrap");
+    const inp = document.getElementById("boot-dir-password") as HTMLInputElement | null;
+    const on = Boolean(chk?.checked);
+    if (wrap) wrap.style.display = on ? "block" : "none";
+    if (inp) inp.required = on;
+  }
+
+  function enforceRoleDefaultFilters(user: any) {
+    if (!user) return;
+    if (user.role === "TEAM_LEADER") {
+      STATE.tlMf = user.assigned_mf;
+      STATE.tlShift = user.assigned_shift;
+      STATE.tlName = user.full_name;
+    } else if (user.role === "SHIFT_SUPERVISOR") {
+      STATE.tlShift = user.assigned_shift;
+    } else if (user.role === "PRODUCTION_COORDINATOR" || user.role === "MF_MANAGER") {
+      STATE.mf = user.assigned_mf;
+      STATE.plannerMf = user.assigned_mf;
+      STATE.tlMf = user.assigned_mf;
+      const selMf = document.getElementById("sel-mf") as HTMLSelectElement | null;
+      if (selMf) selMf.value = user.assigned_mf;
+    }
+  }
+
+  function applyRoleAccessUI(user: any) {
+    CURRENT_USER = user;
+    const role = user.role;
+    const allowedTabs = getAllowedTabsForUser(user);
+    const isTL = role === "TEAM_LEADER";
+    const isSup = role === "SHIFT_SUPERVISOR";
+    const isPlanner = role === "PRODUCTION_PLANNER";
+    const isCoord = role === "PRODUCTION_COORDINATOR";
+    const isMfm = role === "MF_MANAGER";
+
+    const mfPart = user.assigned_mf === "ALL" ? "All Plant" : user.assigned_mf;
+    const shPart = user.assigned_shift === "ALL" ? "All Shifts" : `Shift ${user.assigned_shift}`;
+
+    // Sidebar user card, role badge, and top-right scope chip
+    const pill = document.getElementById("user-identity-pill");
+    if (pill) pill.style.display = "flex";
+    const nameEl = document.getElementById("hdr-user-name");
+    if (nameEl) nameEl.textContent = user.full_name;
+    const scopeEl = document.getElementById("hdr-user-scope");
+    if (scopeEl) scopeEl.textContent = `${user.role_label} • ${mfPart} • ${shPart}`;
+    const topChip = document.getElementById("hdr-top-scope-chip");
+    if (topChip) {
+      topChip.style.display = "inline-flex";
+      topChip.textContent = `${user.role_label} • ${mfPart}${user.assigned_shift !== "ALL" ? ` • Shift ${user.assigned_shift}` : ""}`;
+    }
+    const badgeEl = document.getElementById("hdr-role-badge");
+    if (badgeEl) {
+      const shortBadges: Record<string, string> = {
+        TEAM_LEADER: "TL",
+        SHIFT_SUPERVISOR: "SUP",
+        PRODUCTION_PLANNER: "PLAN",
+        PRODUCTION_COORDINATOR: "COORD",
+        MF_MANAGER: "MFM",
+        PLANT_HEAD: "PLANT",
+        OPERATION_HEAD: "EXEC",
+      };
+      badgeEl.textContent = shortBadges[role] || "MIS";
+    }
+
+    const navLbl = document.getElementById("sidebar-nav-lbl");
+    if (navLbl) {
+      const navTitles: Record<string, string> = {
+        TEAM_LEADER: "Team Leader View",
+        SHIFT_SUPERVISOR: "Shift Supervisor Views",
+        PRODUCTION_PLANNER: "Production Planner Views",
+        PRODUCTION_COORDINATOR: "Coordinator Views",
+        MF_MANAGER: "MF Manager Views",
+        PLANT_HEAD: "Plant Head Views",
+        OPERATION_HEAD: "Executive Navigation",
+      };
+      navLbl.textContent = navTitles[role] || "Workspace Views";
+    }
+
+    // Strict role-only chrome visibility classes
+    document.body.classList.toggle("tl-only-mode", isTL);
+    document.body.classList.toggle("role-no-exec-filters", isTL || isSup || isPlanner);
+    document.body.classList.toggle("role-no-period-nav", isTL || isSup);
+    document.body.classList.toggle("role-no-input-folder", !["PRODUCTION_PLANNER", "PRODUCTION_COORDINATOR", "PLANT_HEAD", "OPERATION_HEAD"].includes(role));
+    document.body.classList.toggle("role-no-callout", isTL || isSup || isPlanner);
+
+    // Keep 3-shift full-day rollup + SAP MB51 reconciliation visible for Team Leaders too
+    const rollupPnl = document.getElementById("pnl-tl-rollup");
+    if (rollupPnl) rollupPnl.style.display = "block";
+
+    // Strictly show ONLY the user's allowed navigation views in the left sidebar & tailor labels
+    document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
+      const tabId = btn.getAttribute("data-tab") || "";
+      const el = btn as HTMLElement;
+      const isAllowed = allowedTabs.includes(tabId);
+      el.style.display = isAllowed ? "" : "none";
+      if (isAllowed && tabId !== "missing-price") {
+        el.textContent = getTabLabelForRole(tabId, role);
+      }
+    });
+
+    // Update Theme button label
+    const themeBtn = document.getElementById("btn-theme");
+    if (themeBtn) {
+      const isLight = document.body.classList.contains("light-mode");
+      themeBtn.textContent = isLight ? "🌙 Switch to Dark Mode" : "☀️ Switch to Light Mode";
+    }
+
+    enforceRoleDefaultFilters(user);
+    onNewUserRoleChange();
+
+    // Navigate directly to role's dedicated landing workspace
+    let defaultTab = "daily-exec";
+    if (isTL) defaultTab = "team-leader";
+    else if (isPlanner) defaultTab = "planner";
+    else if (isSup || isCoord || isMfm) defaultTab = "workflow";
+    switchTab(defaultTab, null);
+  }
+
+  let AUTH_PASSWORD_REQUIRED = false;
+
+  function onLoginUserSelectChange() {
+    const selWrap = document.getElementById("login-user-select-wrap");
+    const shiftWrap = document.getElementById("login-shift-wrap");
+    if (!shiftWrap) return;
+    const usingDropdown = selWrap && selWrap.style.display !== "none";
+    const uname = usingDropdown
+      ? ((document.getElementById("login-username-select") as HTMLSelectElement | null)?.value || "").trim().toLowerCase()
+      : ((document.getElementById("login-username") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+
+    const matched = LOGIN_DROPDOWN_USERS.find((u: any) => String(u.username || "").toLowerCase() === uname);
+    const needsShift = matched
+      ? Boolean(matched.requires_shift)
+      : (uname.startsWith("tl_") || uname.includes("supervisor"));
+    shiftWrap.style.display = needsShift ? "block" : "none";
+  }
+
+  function populateLoginUserDropdown(users: any[]) {
+    LOGIN_DROPDOWN_USERS = Array.isArray(users) ? users : [];
+    const sel = document.getElementById("login-username-select") as HTMLSelectElement | null;
+    if (!sel) return;
+    sel.innerHTML = "";
+    const grouped: Record<string, any[]> = {};
+    LOGIN_DROPDOWN_USERS.forEach((u: any) => {
+      const grp = u.role_label || u.role || "Users";
+      if (!grouped[grp]) grouped[grp] = [];
+      grouped[grp].push(u);
+    });
+    Object.entries(grouped).forEach(([grpLabel, list]) => {
+      const og = document.createElement("optgroup");
+      og.label = grpLabel;
+      list.forEach((u: any) => {
+        const opt = document.createElement("option");
+        opt.value = u.username;
+        opt.textContent = `${u.username} — ${u.full_name || u.role_label || u.username}`;
+        og.appendChild(opt);
+      });
+      sel.appendChild(og);
+    });
+    onLoginUserSelectChange();
+  }
+
+  async function initAuthGate(clearBanner = true) {
+    try {
+      const res = await fetch("/api/auth/status");
+      const st = await res.json();
+      AUTH_PASSWORD_REQUIRED = Boolean(st.password_required);
+      const formBoot = document.getElementById("form-auth-bootstrap");
+      const formLogin = document.getElementById("form-auth-login");
+      const titleLbl = document.getElementById("auth-card-title-lbl");
+      const selWrap = document.getElementById("login-user-select-wrap");
+      const inpWrap = document.getElementById("login-user-input-wrap");
+      const pwWrap = document.getElementById("login-password-wrap");
+      const inpUser = document.getElementById("login-username") as HTMLInputElement | null;
+      const inpPw = document.getElementById("login-password") as HTMLInputElement | null;
+
+      if (st.needs_setup) {
+        if (formBoot) formBoot.style.display = "flex";
+        if (formLogin) formLogin.style.display = "none";
+        if (titleLbl) titleLbl.textContent = "Setup Account";
+        toggleBootDirPassBox();
+      } else {
+        if (formBoot) formBoot.style.display = "none";
+        if (formLogin) formLogin.style.display = "flex";
+        if (titleLbl) titleLbl.textContent = "Sign In";
+
+        const useDropdown = !AUTH_PASSWORD_REQUIRED && Array.isArray(st.login_users) && st.login_users.length > 0;
+        if (useDropdown) {
+          populateLoginUserDropdown(st.login_users);
+          if (selWrap) selWrap.style.display = "block";
+          if (inpWrap) inpWrap.style.display = "none";
+          if (pwWrap) pwWrap.style.display = "none";
+          if (inpUser) inpUser.required = false;
+          if (inpPw) inpPw.required = false;
+        } else {
+          LOGIN_DROPDOWN_USERS = Array.isArray(st.login_users) ? st.login_users : [];
+          if (selWrap) selWrap.style.display = "none";
+          if (inpWrap) inpWrap.style.display = "block";
+          if (pwWrap) pwWrap.style.display = AUTH_PASSWORD_REQUIRED ? "block" : "none";
+          if (inpUser) inpUser.required = true;
+          if (inpPw) inpPw.required = AUTH_PASSWORD_REQUIRED;
+          onLoginUserSelectChange();
+        }
+      }
+    } catch { /* ignore */ }
+    if (clearBanner) showAuthOverlay("", false);
+    else showAuthOverlay((document.getElementById("auth-err-banner")?.textContent) || "", true);
+  }
+
+  async function submitFirstRunBootstrap(ev: Event) {
+    ev.preventDefault();
+    const getVal = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value || "";
+    const username = getVal("boot-username").trim();
+    const full_name = getVal("boot-fullname").trim();
+    const password = getVal("boot-password");
+    const seed_plant_roles = Boolean((document.getElementById("boot-seed-roles") as HTMLInputElement | null)?.checked);
+    const directory_password = seed_plant_roles ? getVal("boot-dir-password") : undefined;
+
+    showAuthOverlay("Initializing...", false);
+    try {
+      const res = await fetch("/api/auth/bootstrap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, full_name, password, seed_plant_roles, directory_password }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok && j.token && j.user) {
+        AUTH_TOKEN = j.token;
+        applyRoleAccessUI(j.user);
+        hideAuthOverlay();
+        await loadAllDataFromServer();
+        await loadUsersDirectory();
+      } else {
+        showAuthOverlay(j.error || "Initialization failed.", true);
+      }
+    } catch {
+      showAuthOverlay("Network error while initializing portal.", true);
+    }
+  }
+
+  async function submitCredentialLogin(ev: Event) {
+    ev.preventDefault();
+    const selWrap = document.getElementById("login-user-select-wrap");
+    const shiftWrap = document.getElementById("login-shift-wrap");
+    const usingDropdown = selWrap && selWrap.style.display !== "none";
+    const username = usingDropdown
+      ? ((document.getElementById("login-username-select") as HTMLSelectElement | null)?.value || "").trim()
+      : ((document.getElementById("login-username") as HTMLInputElement | null)?.value || "").trim();
+    const password = AUTH_PASSWORD_REQUIRED
+      ? ((document.getElementById("login-password") as HTMLInputElement | null)?.value || "")
+      : "";
+    const shiftNeeded = Boolean(shiftWrap && shiftWrap.style.display !== "none");
+    const shift = shiftNeeded
+      ? ((document.getElementById("login-shift-select") as HTMLSelectElement | null)?.value || "A")
+      : undefined;
+
+    if (!username) {
+      showAuthOverlay("Please select a user.", true);
+      return;
+    }
+    if (AUTH_PASSWORD_REQUIRED && !password) {
+      showAuthOverlay("Please enter your password.", true);
+      return;
+    }
+    showAuthOverlay("", false);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password, shift }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (res.ok && j.ok && j.token && j.user) {
+        AUTH_TOKEN = j.token;
+        const pwInp = document.getElementById("login-password") as HTMLInputElement | null;
+        if (pwInp) pwInp.value = "";
+        applyRoleAccessUI(j.user);
+        hideAuthOverlay();
+        await loadAllDataFromServer();
+        if (["OPERATION_HEAD", "PLANT_HEAD"].includes(j.user.role)) {
+          await loadUsersDirectory();
+        }
+      } else {
+        showAuthOverlay(j.error || "Sign in failed.", true);
+      }
+    } catch {
+      showAuthOverlay("Network error while signing in.", true);
+    }
+  }
+
+  async function signOutCurrentUser() {
+    try {
+      if (AUTH_TOKEN) {
+        await apiFetch("/api/auth/logout", { method: "POST" });
+      }
+    } catch { /* ignore */ }
+    AUTH_TOKEN = "";
+    CURRENT_USER = null;
+    DATA = null;
+    DEV_LIST = [];
+    USERS_LIST = [];
+    document.body.classList.remove(
+      "tl-only-mode",
+      "role-no-exec-filters",
+      "role-no-period-nav",
+      "role-no-input-folder",
+      "role-no-callout"
+    );
+    const pill = document.getElementById("user-identity-pill");
+    if (pill) pill.style.display = "none";
+    const topChip = document.getElementById("hdr-top-scope-chip");
+    if (topChip) topChip.style.display = "none";
+    await initAuthGate(true);
+  }
+
   Object.assign(window, {
+    toggleSidebar,
+    onPartsSortDropdownChange,
+    onPartsTopNChange,
+    toggleBootDirPassBox,
+    onLoginUserSelectChange,
+    submitFirstRunBootstrap,
+    submitCredentialLogin,
+    signOutCurrentUser,
+    downloadInputFileAuth,
+    openTLRow4MModal,
+    openTLCommon4MModal,
+    toggleTLUnplannedForm,
+    onTLUnplannedPresetChange,
+    saveUnplannedTLPart,
+    setTLHistoryMode,
+    setTLReconMode,
+    jumpToTLEditDate,
+    setWorkflowFilterMode,
+    setWorkflowDateMode,
+    toggleAllWorkflowChecks,
+    updateBulkWorkflowBar,
+    submitBulkWorkflowAction,
+    renderWorkflowTab,
+    submitWorkflowAction,
+    quickCoordinator4MDecision,
+    onNewUserRoleChange,
+    loadUsersDirectory,
+    renderUsersTable,
+    createUserFromPanel,
+    resetUserPasswordFromRow,
+    toggleUserActiveFromRow,
     onTopDateChange,
+    onDateRangeChange,
+    applyDateRangePreset,
     onFilterChange,
     onDbYearChange,
     onDbPeriodChange,
@@ -6159,6 +9340,24 @@ export async function bootDashboardEngine() {
     openInputFolderModal,
     closeInputFolderModal,
     refreshInputFolderList,
+    onPlannerFilterChange,
+    togglePlannerAddForm,
+    onPlannerPartPresetChange,
+    onPlannerInputChange,
+    renderPlannerTab,
+    saveSinglePlannerRow,
+    saveAllPlannerRows,
+    addPlannerManualRow,
+    deletePlannerRow,
+    triggerPlannerExcelUpload,
+    handlePlannerExcelUpload,
+    onTLFilterChange,
+    onTLNameInput,
+    setTLShift,
+    onTLInputChange,
+    fillTLActualsFromPlan,
+    renderTeamLeaderTab,
+    saveTeamLeaderShiftActuals,
   });
 
   document.addEventListener("click", (e: any) => {
@@ -6178,10 +9377,12 @@ export async function bootDashboardEngine() {
   });
 
   window.addEventListener("resize", () => {
-    drawProductionComboChart();
-    renderDailyExecutiveUpdate();
-    renderManpowerTab();
+    if (CURRENT_USER?.role !== "TEAM_LEADER") {
+      drawProductionComboChart();
+      renderDailyExecutiveUpdate();
+      renderManpowerTab();
+    }
   });
 
-  await loadAllDataFromServer();
+  await initAuthGate(true);
 }

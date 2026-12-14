@@ -9,12 +9,21 @@ import {
   getDeviationsFromDb,
   getCalloutsFromDb,
   getManpowerActionsMap,
+  getDailyPlanEntriesFromDb,
+  saveDailyPlanEntriesToDb,
+  clearDailyPlanEntriesInDb,
+  exportMergedPlanRowsToWorkbook,
+  getShiftActualsFromDb,
+  getWorkflowAuditLogFromDb,
   saveCrmRolloverToDb,
   saveDashboardSnapshotToDb,
   getPeriodDbSummary,
   listAllPeriods,
   registerPeriodInRegistry,
+  getPlantTodayIso,
 } from './db.ts';
+import type { SafeUser } from './auth.ts';
+import { mfMatches, shiftMatches } from './auth.ts';
 
 export const EXACT_FILES: Record<string, string[]> = {
   crm: ['CRM.xlsx', 'CRM.xls', 'CRM.xlsm'],
@@ -590,10 +599,23 @@ function loadMb52PlantStock(periodDir: string): Record<string, number> {
   }
 }
 
-function readAllProductionPlanSheets(filepath: string) {
+export interface ShiftPlanRow {
+  part: string;
+  mf: string;
+  line: string;
+  name: string;
+  shift_a: number;
+  shift_b: number;
+  shift_c: number;
+  plan_qty: number;
+  date: string;
+  source?: string;
+}
+
+export function readAllProductionPlanSheets(filepath: string): ShiftPlanRow[] {
   const wb = XLSX.readFile(filepath);
   const expectedNorm = ['date', 'mini factory', 'product number', 'product name', 'total'];
-  const consolidated: Array<{ part: string; mf: string; line: string; name: string; plan_qty: number; date: string }> = [];
+  const consolidated: ShiftPlanRow[] = [];
 
   for (const sheet of wb.SheetNames) {
     const aoa = sheetToAoa(wb.Sheets[sheet]);
@@ -620,7 +642,9 @@ function readAllProductionPlanSheets(filepath: string) {
     const cTot = findCol(headers, ['Total', 'Production Plan', 'Plan', 'Plan Qty']);
     if (!cPart) continue;
 
-    const shiftCols = headers.filter((col) => ['A', 'B', 'C', 'SHIFT A', 'SHIFT B', 'SHIFT C'].includes(col.trim().toUpperCase()));
+    const cShiftA = headers.find((col) => ['A', 'SHIFT A', 'SHIFT_A', 'S1', '1ST SHIFT'].includes(col.trim().toUpperCase())) || null;
+    const cShiftB = headers.find((col) => ['B', 'SHIFT B', 'SHIFT_B', 'S2', '2ND SHIFT'].includes(col.trim().toUpperCase())) || null;
+    const cShiftC = headers.find((col) => ['C', 'SHIFT C', 'SHIFT_C', 'S3', '3RD SHIFT'].includes(col.trim().toUpperCase())) || null;
 
     let lastDateIso = '';
     let lastMf = sheet.trim();
@@ -640,21 +664,114 @@ function readAllProductionPlanSheets(filepath: string) {
         if (dIso) lastDateIso = dIso;
       }
 
-      const shSum = shiftCols.reduce((acc, sc) => acc + toFloat(r[sc]), 0);
-      const totVal = cTot ? toFloat(r[cTot]) : 0;
-      const planQty = totVal === 0 && shSum > 0 ? shSum : totVal;
+      let sA = cShiftA ? Math.max(0, toFloat(r[cShiftA])) : 0;
+      let sB = cShiftB ? Math.max(0, toFloat(r[cShiftB])) : 0;
+      let sC = cShiftC ? Math.max(0, toFloat(r[cShiftC])) : 0;
+      const shSum = sA + sB + sC;
+      const totVal = cTot ? Math.max(0, toFloat(r[cTot])) : 0;
+      const planQty = totVal === 0 && shSum > 0 ? shSum : (shSum > 0 ? shSum : totVal);
+      if (shSum === 0 && totVal > 0) {
+        sA = Number((totVal * 0.38).toFixed(0));
+        sB = Number((totVal * 0.35).toFixed(0));
+        sC = Math.max(0, Number((totVal - sA - sB).toFixed(2)));
+      }
 
       consolidated.push({
         part,
         mf,
         line: cLine ? cleanStr(r[cLine]) : '',
         name: cName ? cleanStr(r[cName]) : '',
-        plan_qty: planQty,
+        shift_a: Number(sA.toFixed(2)),
+        shift_b: Number(sB.toFixed(2)),
+        shift_c: Number(sC.toFixed(2)),
+        plan_qty: Number(planQty.toFixed(2)),
         date: lastDateIso,
+        source: 'EXCEL',
       });
     }
   }
   return consolidated;
+}
+
+export function loadMergedProductionPlanRows(periodYm = DEFAULT_PERIOD_YM): ShiftPlanRow[] {
+  const { periodYm: safeYm, periodDir } = getPeriodPaths(periodYm);
+  const fPlan = resolveExactFile(periodDir, EXACT_FILES.prod_plan, false);
+  const mergedMap = new Map<string, ShiftPlanRow>();
+
+  if (fPlan) {
+    try {
+      const excelRows = readAllProductionPlanSheets(fPlan);
+      for (const r of excelRows) {
+        if (!r.date || !r.part) continue;
+        const k = `${r.date}::${r.mf}::${r.part}`;
+        const prev = mergedMap.get(k);
+        if (prev) {
+          prev.shift_a = Number((prev.shift_a + r.shift_a).toFixed(2));
+          prev.shift_b = Number((prev.shift_b + r.shift_b).toFixed(2));
+          prev.shift_c = Number((prev.shift_c + r.shift_c).toFixed(2));
+          prev.plan_qty = Number((prev.plan_qty + r.plan_qty).toFixed(2));
+        } else {
+          mergedMap.set(k, { ...r });
+        }
+      }
+    } catch (e) {
+      console.warn('[Planner] Error reading Production Plan.xlsx:', e);
+    }
+  }
+
+  // Overlay manual / DB-saved planner entries (authoritative over Excel for same date::mf::part)
+  const dbRows = getDailyPlanEntriesFromDb(safeYm);
+  for (const dr of dbRows) {
+    const k = `${dr.date}::${dr.mf}::${dr.part}`;
+    mergedMap.set(k, {
+      date: dr.date,
+      mf: dr.mf,
+      line: dr.line,
+      part: dr.part,
+      name: dr.name,
+      shift_a: Number(dr.shift_a || 0),
+      shift_b: Number(dr.shift_b || 0),
+      shift_c: Number(dr.shift_c || 0),
+      plan_qty: Number(dr.total_qty || (dr.shift_a + dr.shift_b + dr.shift_c)),
+      source: dr.source || 'MANUAL',
+    });
+  }
+
+  return Array.from(mergedMap.values()).sort(
+    (a, b) => a.date.localeCompare(b.date) || a.mf.localeCompare(b.mf) || a.part.localeCompare(b.part)
+  );
+}
+
+export function syncMergedProductionPlanToExcel(periodYm = DEFAULT_PERIOD_YM) {
+  const merged = loadMergedProductionPlanRows(periodYm);
+  if (merged.length > 0) {
+    exportMergedPlanRowsToWorkbook(merged, periodYm);
+  }
+  return merged;
+}
+
+export function importUploadedProductionPlanToDb(periodYm = DEFAULT_PERIOD_YM) {
+  const { periodYm: safeYm, periodDir } = getPeriodPaths(periodYm);
+  const fPlan = resolveExactFile(periodDir, EXACT_FILES.prod_plan, false);
+  if (!fPlan) return { ok: false, imported_count: 0 };
+  const excelRows = readAllProductionPlanSheets(fPlan);
+  clearDailyPlanEntriesInDb(safeYm);
+  const res = saveDailyPlanEntriesToDb(
+    excelRows.map((r) => ({
+      date: r.date,
+      mf: r.mf,
+      line: r.line,
+      part: r.part,
+      name: r.name,
+      shift_a: r.shift_a,
+      shift_b: r.shift_b,
+      shift_c: r.shift_c,
+      total_qty: r.plan_qty,
+    })),
+    safeYm,
+    'EXCEL'
+  );
+  return { ok: true, imported_count: res.saved_count };
 }
 
 function buildCriticalRmpmPayload(periodDir: string, mb51Rows: Array<{ part: string; date: string; qty: number }>, defaultCutoffIso: string) {
@@ -1568,8 +1685,11 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
   const fCal = resolveExactFile(periodDir, EXACT_FILES.calendar, false);
   const fMaster = resolveExactFile(periodDir, EXACT_FILES.master, false);
 
+  const mergedPlanRowsEarly = loadMergedProductionPlanRows(safeYm);
+  const teamLeaderActualsEarly = getShiftActualsFromDb(safeYm);
+
   const missingCoreFiles: string[] = [];
-  if (!fPlan) missingCoreFiles.push('Production Plan.xlsx');
+  if (!fPlan && mergedPlanRowsEarly.length === 0) missingCoreFiles.push('Production Plan.xlsx');
   if (!fDemand) missingCoreFiles.push('Demand.xlsx');
   if (!fMb51) missingCoreFiles.push('Mb51.xlsx');
   if (!fPrice) missingCoreFiles.push('Price.xlsx');
@@ -1587,8 +1707,9 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
         period_label: formatPeriodLabel(safeYm),
         input_dir: periodDir,
         default_ref_date: fallbackDate,
+        server_today: getPlantTodayIso(),
         total_working_days: totalWorkingDays,
-        minifactories: [],
+        minifactories: Array.from(new Set(mergedPlanRowsEarly.map((r) => r.mf).filter(isValidMf))).sort(),
         calendar: calRecords,
         has_crm_rollover: false,
         missing_files: missingCoreFiles,
@@ -1597,9 +1718,13 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       },
       products: [],
       daily_events: [],
+      daily_reconciliation: [],
       deviations,
       callouts,
       manpower_actions: getManpowerActionsMap(safeYm),
+      planner_rows: mergedPlanRowsEarly,
+      team_leader_actuals: teamLeaderActualsEarly,
+      workflow_audit_log: getWorkflowAuditLogFromDb(safeYm),
       rmpm: rmpmPayload,
       crm: { available: false, cutoff_date: fallbackDate, cutoff_week: 1, weeks: [], lines: [], rows: [] },
       daily_exec: { cutoff_date: fallbackDate, lines: [], part_daily: [], weekly: [], week_parts: [], crm_daily_act: [], calendar_weeks: [] },
@@ -1695,8 +1820,8 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     }
   }
 
-  // E. Production Plan.xlsx
-  const planRows = readAllProductionPlanSheets(fPlan!);
+  // E. Production Plan (Merged Production Plan.xlsx + Manual SQLite Planner Entries)
+  const planRows = mergedPlanRowsEarly;
   const planPartMap: Record<string, { Mini_Factory: string; Product_Name: string; Line: string; Total_Plan_Sheet_Qty: number }> = {};
   const explicitDayPartMap: Record<string, number> = {};
 
@@ -1793,7 +1918,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       });
     }
 
-    const pObj = {
+    const pObj: any = {
       key: `PART::${mf}::${partNo}`,
       mf,
       line: lineName,
@@ -1803,23 +1928,119 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       tot_month_plan_q: Number(totMonthPlanQ.toFixed(2)),
       tot_month_plan_v: Number((totMonthPlanQ * unitPrice).toFixed(2)),
       sheet_total_plan_q: Number(sheetPlanQ.toFixed(2)),
+      daily_act: {} as Record<string, number>,
     };
     productCatalog.push(pObj);
     validPartLookup[partNo] = pObj;
   }
 
+  // SAP MB51 day-level posted quantities (strictly separate from Team Leader shift entries)
   const actualDayPartMap: Record<string, number> = {};
   mb51Rows.forEach((m) => {
-    if (!m.date || !(m.part in validPartLookup)) return;
+    if (!m.date || !m.part) return;
     const dk = `${m.date}::${m.part}`;
     actualDayPartMap[dk] = (actualDayPartMap[dk] || 0.0) + m.qty;
+    if (m.part in validPartLookup) {
+      validPartLookup[m.part].daily_act[m.date] = Number(
+        ((validPartLookup[m.part].daily_act[m.date] || 0) + m.qty).toFixed(2)
+      );
+    }
   });
+
+  // Cumulate Team Leader shift entries (A + B + C) to Day level separately from SAP MB51
+  const tlDayPartMap: Record<string, number> = {};
+  const reconMap: Record<string, any> = {};
+  const getReconRow = (date: string, mf: string, line: string, part: string, name: string) => {
+    const rk = `${date}::${normalizeMfShort(mf)}::${part}`;
+    if (!reconMap[rk]) {
+      reconMap[rk] = {
+        date,
+        mf,
+        line: line || mf,
+        part,
+        name: name || part,
+        plan_a: 0,
+        plan_b: 0,
+        plan_c: 0,
+        day_plan_q: 0,
+        tl_a: 0,
+        tl_b: 0,
+        tl_c: 0,
+        tl_day_q: 0,
+        sap_mb51_q: 0,
+        sap_vs_tl_delta: 0,
+        effective_act_q: 0,
+        actual_source: 'NONE',
+        is_unplanned: false,
+      };
+    }
+    return reconMap[rk];
+  };
+
+  (planRows || []).forEach((pr: any) => {
+    if (!pr.date || !pr.part || !pr.mf) return;
+    const rr = getReconRow(pr.date, pr.mf, pr.line || pr.mf, pr.part, pr.name || pr.part);
+    rr.plan_a += Number(pr.shift_a || 0);
+    rr.plan_b += Number(pr.shift_b || 0);
+    rr.plan_c += Number(pr.shift_c || 0);
+    rr.day_plan_q = rr.plan_a + rr.plan_b + rr.plan_c;
+  });
+
+  (teamLeaderActualsEarly || []).forEach((tl: any) => {
+    if (!tl.date || !tl.part || !tl.mf) return;
+    const dk = `${tl.date}::${tl.part}`;
+    const q = Number(tl.actual_qty || 0);
+    tlDayPartMap[dk] = (tlDayPartMap[dk] || 0) + q;
+    const rr = getReconRow(tl.date, tl.mf, tl.line || tl.mf, tl.part, tl.name || tl.part);
+    const sh = String(tl.shift || '').toUpperCase();
+    if (sh === 'A') rr.tl_a += q;
+    else if (sh === 'B') rr.tl_b += q;
+    else if (sh === 'C') rr.tl_c += q;
+    rr.tl_day_q = rr.tl_a + rr.tl_b + rr.tl_c;
+    if (tl.is_unplanned || rr.day_plan_q <= 0) rr.is_unplanned = true;
+  });
+
+  // Attach day-level SAP MB51 posted qty and compute Delta + Effective Actual (SAP replaces TL when posted)
+  Object.entries(actualDayPartMap).forEach(([dk, mbQty]) => {
+    const [dStr, pStr] = dk.split('::');
+    const prod = validPartLookup[pStr];
+    if (!prod) return;
+    const rr = getReconRow(dStr, prod.mf, prod.line || prod.mf, pStr, prod.name || pStr);
+    rr.sap_mb51_q = Number(mbQty.toFixed(2));
+  });
+
+  const dailyReconciliation = Object.values(reconMap)
+    .map((rr: any) => {
+      const dk = `${rr.date}::${rr.part}`;
+      const mbQty = Number((actualDayPartMap[dk] || rr.sap_mb51_q || 0).toFixed(2));
+      rr.sap_mb51_q = mbQty;
+      rr.tl_day_q = Number(rr.tl_day_q.toFixed(2));
+      rr.sap_vs_tl_delta = Number((mbQty - rr.tl_day_q).toFixed(2));
+      // SAP Posted quantity replaces TL produced quantity once posted in MB51
+      if (mbQty > 0) {
+        rr.effective_act_q = mbQty;
+        rr.actual_source = 'SAP_MB51';
+      } else if (rr.tl_day_q > 0) {
+        rr.effective_act_q = rr.tl_day_q;
+        rr.actual_source = 'TL_PENDING_SAP';
+      } else {
+        rr.effective_act_q = 0;
+        rr.actual_source = 'NONE';
+      }
+      return rr;
+    })
+    .sort((a: any, b: any) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      if (a.mf !== b.mf) return a.mf.localeCompare(b.mf);
+      return a.part.localeCompare(b.part);
+    });
 
   const activeDpKeys = Array.from(
     new Set([
       ...Object.keys(explicitDayPartMap).filter((k) => k.split('::')[1] in validPartLookup),
       ...Object.keys(crmDailyPlanMap).filter((k) => k.split('::')[1] in validPartLookup),
-      ...Object.keys(actualDayPartMap),
+      ...Object.keys(actualDayPartMap).filter((k) => k.split('::')[1] in validPartLookup),
+      ...Object.keys(tlDayPartMap).filter((k) => k.split('::')[1] in validPartLookup),
     ])
   ).sort();
 
@@ -1827,13 +2048,21 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     const [dStr, pStr] = dk.split('::');
     const shQ = Number(explicitDayPartMap[dk] || 0.0);
     const crmQ = Number(crmDailyPlanMap[dk] || 0.0);
+    const sapQ = Number((actualDayPartMap[dk] || 0.0).toFixed(2));
+    const tlQ = Number((tlDayPartMap[dk] || 0.0).toFixed(2));
+    // Official actual: SAP MB51 posted quantity replaces TL actual produced quantity when posted
+    const effectiveActQ = sapQ > 0 ? sapQ : tlQ;
     return {
       date: dStr,
       part: pStr,
       plan_q: Number(shQ.toFixed(2)),
       sheet_plan_q: Number(shQ.toFixed(2)),
       crm_plan_q: Number(crmQ.toFixed(2)),
-      act_q: Number((actualDayPartMap[dk] || 0.0).toFixed(2)),
+      act_q: effectiveActQ,
+      sap_mb51_q: sapQ,
+      tl_day_q: tlQ,
+      sap_vs_tl_delta: Number((sapQ - tlQ).toFixed(2)),
+      actual_source: sapQ > 0 ? 'SAP_MB51' : (tlQ > 0 ? 'TL_PENDING_SAP' : 'NONE'),
     };
   });
 
@@ -2001,6 +2230,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       period_label: formatPeriodLabel(safeYm),
       input_dir: periodDir,
       default_ref_date: defaultRefDate,
+      server_today: getPlantTodayIso(),
       total_working_days: totalWorkingDays,
       minifactories,
       calendar: calRecords,
@@ -2011,9 +2241,13 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     },
     products: productCatalog,
     daily_events: dailyPartEvents,
+    daily_reconciliation: dailyReconciliation,
     deviations,
     callouts,
     manpower_actions: manpowerActions,
+    planner_rows: planRows,
+    team_leader_actuals: teamLeaderActualsEarly,
+    workflow_audit_log: getWorkflowAuditLogFromDb(safeYm),
     rmpm: rmpmPayload,
     crm: {
       available: crmFull.available,
@@ -2048,4 +2282,152 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
   finalPayload.meta.periods = listAllPeriods();
 
   return finalPayload;
+}
+
+export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
+  const full = buildStrictData(periodYm);
+
+  const emptyRmpm = { available: false, suppliers: [], weeks: [], part1: [], part2: [], solean: [], hyundai: [] };
+  const emptyCrm = { available: false, cutoff_date: full.meta.default_ref_date, cutoff_week: 1, weeks: [], lines: [], rows: [] };
+  const emptyDailyExec = { cutoff_date: full.meta.default_ref_date, lines: [], part_daily: [], weekly: [], week_parts: [], crm_daily_act: [], calendar_weeks: [] };
+  const emptyManpower = { available: false, units: [], shifts: [], categories: [], dates: [], records: [], employees: [], requirements_by_month: {}, working_days_by_month: {} };
+
+  // 1. TEAM LEADER: ONLY their assigned Mini Factory & Shift Entry + Shift 4M logs
+  if (user.role === 'TEAM_LEADER') {
+    const scopedPlans = (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf));
+    const scopedActuals = (full.team_leader_actuals || []).filter(
+      (a: any) => mfMatches(user.assigned_mf, a.mf) && shiftMatches(user.assigned_shift, a.shift)
+    );
+    const scopedDevs = (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory']));
+    const scopedAudit = (full.workflow_audit_log || []).filter(
+      (l: any) => mfMatches(user.assigned_mf, l.mf) && (!l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift))
+    );
+    return {
+      meta: { ...full.meta, minifactories: [user.assigned_mf] },
+      products: (full.products || [])
+        .filter((p: any) => mfMatches(user.assigned_mf, p.mf))
+        .map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
+      daily_events: [],
+      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      deviations: scopedDevs,
+      callouts: [],
+      manpower_actions: {},
+      planner_rows: scopedPlans,
+      team_leader_actuals: scopedActuals,
+      workflow_audit_log: scopedAudit,
+      rmpm: emptyRmpm,
+      crm: emptyCrm,
+      daily_exec: emptyDailyExec,
+      manpower: emptyManpower,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 2. SHIFT SUPERVISOR: All Plant Mini Factories, strictly for their login-selected Shift (Verify-Only)
+  if (user.role === 'SHIFT_SUPERVISOR') {
+    const scopedActuals = (full.team_leader_actuals || []).filter((a: any) => shiftMatches(user.assigned_shift, a.shift));
+    const scopedDevs = (full.deviations || []).filter((d: any) => !d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift));
+    const scopedAudit = (full.workflow_audit_log || []).filter((l: any) => !l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift));
+    return {
+      meta: full.meta,
+      products: (full.products || []).map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
+      daily_events: [],
+      daily_reconciliation: full.daily_reconciliation || [],
+      deviations: scopedDevs,
+      callouts: [],
+      manpower_actions: {},
+      planner_rows: full.planner_rows || [],
+      team_leader_actuals: scopedActuals,
+      workflow_audit_log: scopedAudit,
+      rmpm: emptyRmpm,
+      crm: emptyCrm,
+      daily_exec: emptyDailyExec,
+      manpower: emptyManpower,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 3. PRODUCTION PLANNER: Production Planner + CRM Rollover across Mini Factories
+  if (user.role === 'PRODUCTION_PLANNER') {
+    return {
+      meta: full.meta,
+      products: (full.products || []).map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
+      daily_events: [],
+      daily_reconciliation: full.daily_reconciliation || [],
+      deviations: [],
+      callouts: [],
+      manpower_actions: {},
+      planner_rows: full.planner_rows || [],
+      team_leader_actuals: [],
+      workflow_audit_log: [],
+      rmpm: emptyRmpm,
+      crm: full.crm,
+      daily_exec: emptyDailyExec,
+      manpower: emptyManpower,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 4. PRODUCTION COORDINATOR: Strictly their assigned Mini Factory (Plan vs Actual + Planner + Accept/Reject)
+  if (user.role === 'PRODUCTION_COORDINATOR') {
+    const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
+    const scopedPartSet = new Set(scopedProducts.map((p: any) => p.part));
+    return {
+      meta: { ...full.meta, minifactories: [user.assigned_mf] },
+      products: scopedProducts,
+      daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
+      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
+      callouts: [],
+      manpower_actions: {},
+      planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      team_leader_actuals: (full.team_leader_actuals || []).filter((a: any) => mfMatches(user.assigned_mf, a.mf)),
+      workflow_audit_log: (full.workflow_audit_log || []).filter((l: any) => mfMatches(user.assigned_mf, l.mf)),
+      rmpm: emptyRmpm,
+      crm: emptyCrm,
+      daily_exec: emptyDailyExec,
+      manpower: emptyManpower,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 5. MINI FACTORY MANAGER: Strictly their assigned Mini Factory (4M/Escalation/Recoverability, Plan vs Actual, Daily Update, Manpower)
+  if (user.role === 'MF_MANAGER') {
+    const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
+    const scopedPartSet = new Set(scopedProducts.map((p: any) => p.part));
+    const mp = full.manpower;
+    const scopedMp = mp && mp.available
+      ? {
+          ...mp,
+          units: (mp.units || []).filter((u: string) => mfMatches(user.assigned_mf, u)),
+          records: (mp.records || []).filter((r: any) => mfMatches(user.assigned_mf, r.unit)),
+          employees: (mp.employees || []).filter((e: any) => mfMatches(user.assigned_mf, e.unit)),
+        }
+      : emptyManpower;
+    return {
+      meta: { ...full.meta, minifactories: [user.assigned_mf] },
+      products: scopedProducts,
+      daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
+      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
+      callouts: full.callouts || [],
+      manpower_actions: full.manpower_actions || {},
+      planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      team_leader_actuals: (full.team_leader_actuals || []).filter((a: any) => mfMatches(user.assigned_mf, a.mf)),
+      workflow_audit_log: (full.workflow_audit_log || []).filter((l: any) => mfMatches(user.assigned_mf, l.mf)),
+      rmpm: emptyRmpm,
+      crm: emptyCrm,
+      daily_exec: {
+        ...full.daily_exec,
+        part_daily: (full.daily_exec?.part_daily || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf)),
+        week_parts: (full.daily_exec?.week_parts || []).filter((w: any) => mfMatches(user.assigned_mf, w.mf)),
+        crm_daily_act: (full.daily_exec?.crm_daily_act || []).filter((c: any) => mfMatches(user.assigned_mf, c.mf)),
+      },
+      manpower: scopedMp,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 6. PLANT HEAD & OPERATION HEAD: Full plant-wide executive visibility
+  return full;
 }
