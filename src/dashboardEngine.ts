@@ -1864,12 +1864,13 @@ export async function bootDashboardEngine() {
       svg += `<rect x="${cx - barW - 0.8}" y="${padT + plotH - hP}" width="${barW}" height="${hP}" fill="#17365d" rx="1.5" ${clickAttr}><title>${cat} Plan: ${fmtFn(pV)} (Click to drill down to Materials)</title></rect>`;
       svg += `<rect x="${cx + 0.8}" y="${padT + plotH - hA}" width="${barW}" height="${hA}" fill="#38bdf8" rx="1.5" ${clickAttr}><title>${cat} Actual: ${fmtFn(aV)} (Click to drill down to Materials)</title></rect>`;
 
-      if (categories.length <= 12 && grpW >= 24) {
+      if (grpW >= 14) {
+        const effValLbl = categories.length > 10 ? Math.max(7.5, fValLbl - 1) : fValLbl;
         if (pV > 0.005) {
-          svg += `<text x="${cx - barW / 2 - 1}" y="${Math.max(padT + fValLbl, padT + plotH - hP - 3)}" text-anchor="middle" fill="var(--text-main)" font-size="${fValLbl}" font-weight="700">${fmtFn(pV)}</text>`;
+          svg += `<text x="${cx - barW / 2 - 1}" y="${Math.max(padT + effValLbl, padT + plotH - hP - 3)}" text-anchor="middle" fill="var(--text-main)" font-size="${effValLbl}" font-weight="700">${fmtFn(pV)}</text>`;
         }
         if (aV > 0.005) {
-          svg += `<text x="${cx + barW / 2 + 1}" y="${Math.max(padT + fValLbl, padT + plotH - hA - 3)}" text-anchor="middle" fill="#0369a1" font-size="${fValLbl}" font-weight="800">${fmtFn(aV)}</text>`;
+          svg += `<text x="${cx + barW / 2 + 1}" y="${Math.max(padT + effValLbl, padT + plotH - hA - 3)}" text-anchor="middle" fill="#0369a1" font-size="${effValLbl}" font-weight="800">${fmtFn(aV)}</text>`;
         }
       }
       const rot = categories.length > 7 ? `transform="rotate(-32 ${cx} ${padT + plotH + fCat + 2})" text-anchor="end"` : `text-anchor="middle"`;
@@ -5899,11 +5900,12 @@ export async function bootDashboardEngine() {
       makeTextBoxXml(2, "Accent", 0, 0, 13.333, 0.25, makeParaXml("", 10, false, "17365D"), "17365D") +
       makeTextBoxXml(3, "Title", 0.85, 2.25, 11.6, 1.4,
         makeParaXml(`Daily Production Report : ${ddmmyyyy}`, 36, true, "17365D", "l") +
-        makeParaXml("EXECUTIVE PRODUCTION & CRM ROLLOVER UPDATE", 18, true, "2563EB", "l")
+        makeParaXml("EXECUTIVE PRODUCTION UPDATE", 18, true, "2563EB", "l")
       ) +
       makeTextBoxXml(4, "Meta", 0.85, 3.85, 11.6, 1.0,
         makeParaXml(dateWorkLine, 13, false, "475569", "l") +
-        makeParaXml("Metric : Value ( mINR) & Metric : Quantity (Nos)  |  4M Deviation & Root Cause", 12, true, "0F766E", "l")
+        makeParaXml("Metric : Value ( mINR) & Metric : Quantity (Nos)  |  4M Deviation & Root Cause", 12, true, "0F766E", "l") +
+        makeParaXml("Version: Executive_Summary_Combined_v32.py", 8.5, false, "94A3B8", "l")
       ) +
       makeTextBoxXml(5, "FooterBar", 0, 7.15, 13.333, 0.35,
         makeParaXml("KSPG Automotive India Pvt. Ltd.  |  Daily Production MIS", 10, true, "FFFFFF", "r"),
@@ -5922,7 +5924,7 @@ export async function bootDashboardEngine() {
       (val1B ? makePicXml(7, "Val1B", "rId3", 0.22, 3.88, 6.38, 3.04) : "") +
       (valWk ? makePicXml(8, "ValWk", "rId4", 6.72, 0.74, 6.38, 3.04) : "") +
       (imgDeltaValChart ? makePicXml(9, "ValDeltaLine", "rId5", 6.72, 3.88, 6.38, 3.04) : "") +
-      makeTextBoxXml(10, "Ftr2L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate", 10, true, "475569", "l")) +
+      makeTextBoxXml(10, "Ftr2L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v32", 8.5, false, "64748B", "l")) +
       makeTextBoxXml(11, "Ftr2R", 10.5, 7.05, 2.6, 0.35, makeParaXml("Value 1 / 2", 10, true, "17365D", "r"));
     const slide2Xml = wrapSlideXml("F1F5F9", s2Shapes);
 
@@ -5937,7 +5939,7 @@ export async function bootDashboardEngine() {
       (valM2 ? makePicXml(7, "ValM2", "rId3", 6.72, 0.74, 6.38, 3.04) : "") +
       (valM3 ? makePicXml(8, "ValM3", "rId4", 0.22, 3.88, 6.38, 3.04) : "") +
       (valMC ? makePicXml(9, "ValMC", "rId5", 6.72, 3.88, 6.38, 3.04) : "") +
-      makeTextBoxXml(10, "Ftr3L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate", 10, true, "475569", "l")) +
+      makeTextBoxXml(10, "Ftr3L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v32", 8.5, false, "64748B", "l")) +
       makeTextBoxXml(11, "Ftr3R", 10.5, 7.05, 2.6, 0.35, makeParaXml("Value 2 / 2", 10, true, "17365D", "r"));
     const slide3Xml = wrapSlideXml("F1F5F9", s3Shapes);
 

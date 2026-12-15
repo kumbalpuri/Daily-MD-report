@@ -870,6 +870,20 @@ function cleanNonNegNum(val: unknown): number {
   return Number.isFinite(n) && n >= 0 ? Number(n.toFixed(2)) : 0;
 }
 
+export function getPlantTodayIso(): string {
+  try {
+    const tz = process.env.PLANT_TIMEZONE || 'Asia/Kolkata';
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch { /* fallback below */ }
+  return new Date().toISOString().slice(0, 10);
+}
+
 export function getDailyPlanEntriesFromDb(periodYm = DEFAULT_PERIOD_YM): DailyPlanEntryRow[] {
   const pdb = getPeriodDb(periodYm);
   return pdb
@@ -1108,8 +1122,10 @@ export function saveShiftActualsToDb(
       submitted_by = excluded.submitted_by
   `);
 
+  const serverToday = getPlantTodayIso();
   let savedCount = 0;
   let skippedLocked = 0;
+  let skippedPastDay = 0;
   const tx = pdb.transaction((items: typeof entries) => {
     for (const e of items) {
       const date = String(e.date || '').trim();
@@ -1117,6 +1133,13 @@ export function saveShiftActualsToDb(
       const part = String(e.part || '').trim();
       const shift = String(e.shift || '').trim().toUpperCase();
       if (!ISO_DATE_RE.test(date) || !mf || !part || !ALLOWED_SHIFTS.has(shift)) continue;
+
+      // Team Leaders can only add or edit entries for today (past & future days are locked)
+      if (actor?.role === 'TEAM_LEADER' && date !== serverToday) {
+        skippedPastDay++;
+        continue;
+      }
+
       const entryKey = `${date}::${mf}::${part}::${shift}`;
       const prev = existingStmt.get(entryKey) as any;
 
@@ -1178,7 +1201,14 @@ export function saveShiftActualsToDb(
 
   tx(Array.isArray(entries) ? entries : []);
   updatePeriodStatsInRegistry(safeYm);
-  return { ok: true, saved_count: savedCount, skipped_locked: skippedLocked, updated_at: now };
+  return {
+    ok: true,
+    saved_count: savedCount,
+    skipped_locked: skippedLocked,
+    skipped_past_day: skippedPastDay,
+    server_today: serverToday,
+    updated_at: now,
+  };
 }
 
 export function applyWorkflowTransition(
@@ -1425,6 +1455,37 @@ export function applyWorkflowTransition(
 
   exportDeviationsDbToExcel(safeYm);
   return { ok: true, from_status: fromStatus, to_status: toStatus };
+}
+
+export function applyBulkWorkflowTransitions(
+  items: Array<{ item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M'; item_key: string }>,
+  action: string,
+  remark: string,
+  actor: { username: string; full_name: string; role: string; assigned_mf: string; assigned_shift: string },
+  periodYm = DEFAULT_PERIOD_YM
+): { ok: boolean; succeeded: number; failed: number; errors: string[] } {
+  let succeeded = 0;
+  let failed = 0;
+  const errors: string[] = [];
+  for (const item of items) {
+    const res = applyWorkflowTransition(
+      {
+        item_type: item.item_type,
+        item_key: item.item_key,
+        action,
+        remark,
+      },
+      actor,
+      periodYm
+    );
+    if (res.ok) {
+      succeeded++;
+    } else {
+      failed++;
+      if (res.error) errors.push(`${item.item_key}: ${res.error}`);
+    }
+  }
+  return { ok: succeeded > 0, succeeded, failed, errors };
 }
 
 export function saveCrmRolloverToDb(
