@@ -35,19 +35,6 @@ export function formatPeriodLabel(ym: string): string {
   return `${MONTH_NAMES[mi] || m} ${y}`;
 }
 
-export function getPlantTodayIso(): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
-}
-
 export function getPeriodPaths(periodYm: string) {
   const safeYm = normalizePeriodYm(periodYm);
   const periodDir = path.resolve(PERIODS_ROOT_DIR, safeYm);
@@ -222,7 +209,8 @@ function initPeriodSchema(periodDb: Database.Database) {
       Recoverable TEXT NOT NULL,
       Escalation TEXT NOT NULL,
       Status TEXT NOT NULL,
-      Updated_At TEXT NOT NULL
+      Updated_At TEXT NOT NULL,
+      Report_Date TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS callouts (
@@ -348,11 +336,10 @@ function initPeriodSchema(periodDb: Database.Database) {
     ['op_head_by', "TEXT NOT NULL DEFAULT ''"],
     ['op_head_at', "TEXT NOT NULL DEFAULT ''"],
     ['op_head_remark', "TEXT NOT NULL DEFAULT ''"],
-    ['is_unplanned', 'INTEGER NOT NULL DEFAULT 0'],
-    ['created_on_date', "TEXT NOT NULL DEFAULT ''"],
   ]);
 
   ensureColumns('deviations', [
+    ['Report_Date', "TEXT NOT NULL DEFAULT ''"],
     ['Shift', "TEXT NOT NULL DEFAULT 'ALL'"],
     ['Entry_Date', "TEXT NOT NULL DEFAULT ''"],
     ['Workflow_Status', "TEXT NOT NULL DEFAULT 'PENDING_MF_MANAGER'"],
@@ -492,6 +479,7 @@ export const DEVIATION_COLS = [
   'Escalation',
   'Status',
   'Updated At',
+  'Report_Date',
 ];
 
 export function syncDeviationsFromExcelToDb(periodYm = DEFAULT_PERIOD_YM) {
@@ -509,8 +497,8 @@ export function syncDeviationsFromExcelToDb(periodYm = DEFAULT_PERIOD_YM) {
           INSERT OR REPLACE INTO deviations (
             Entry_ID, Key, Level, Mini_Factory, Product_Number, Product_Name,
             Category_4M, Issues, Action_Taken, Responsible, Target_Date,
-            Recoverable, Escalation, Status, Updated_At
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            Recoverable, Escalation, Status, Updated_At, Report_Date
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         rows.forEach((r, idx) => {
           const entryId = String(r['Entry_ID'] || r['Key'] || `LEGACY_${idx}`).trim();
@@ -532,7 +520,8 @@ export function syncDeviationsFromExcelToDb(periodYm = DEFAULT_PERIOD_YM) {
             String(r['Recoverable'] || 'Yes').trim(),
             String(r['Escalation'] || 'None').trim(),
             String(r['Status'] || 'Open').trim(),
-            String(r['Updated At'] || new Date().toISOString().slice(0, 16).replace('T', ' ')).trim()
+            String(r['Updated At'] || new Date().toISOString().slice(0, 16).replace('T', ' ')).trim(),
+            String(r['Report_Date'] || '').trim()
           );
         });
       }
@@ -575,6 +564,7 @@ export function getDeviationsFromDb(periodYm = DEFAULT_PERIOD_YM): Record<string
     'Escalation': r.Escalation,
     'Status': r.Status,
     'Updated At': r.Updated_At,
+    'Report_Date': r.Report_Date || r.Entry_Date || '',
     'Shift': r.Shift || 'ALL',
     'Entry_Date': r.Entry_Date || '',
     'Workflow_Status': r.Workflow_Status || 'PENDING_MF_MANAGER',
@@ -632,6 +622,7 @@ export function saveDeviationToDb(
 
   const shiftVal = String(entry['Shift'] || existing?.Shift || 'ALL').trim().toUpperCase();
   const entryDateVal = String(entry['Entry_Date'] || existing?.Entry_Date || '').trim();
+  const reportDateVal = String(entry['Report_Date'] || existing?.Report_Date || entryDateVal || '').trim();
   let wfStatus = existing?.Workflow_Status || defaultWorkflowStatusForRole(actorRole);
   if (existing && actorRole === 'TEAM_LEADER' && (existing.Workflow_Status === 'RETURNED_TO_TL' || existing.Workflow_Status === 'REJECTED_BY_COORDINATOR')) {
     wfStatus = 'PENDING_SUPERVISOR';
@@ -656,8 +647,9 @@ export function saveDeviationToDb(
     'Escalation': String(entry['Escalation'] || 'None').trim(),
     'Status': String(entry['Status'] || 'Open').trim(),
     'Updated At': nowStr,
+    'Report_Date': reportDateVal,
     'Shift': ['A', 'B', 'C'].includes(shiftVal) ? shiftVal : 'ALL',
-    'Entry_Date': entryDateVal,
+    'Entry_Date': entryDateVal || reportDateVal,
     'Workflow_Status': wfStatus,
     'Created_By': existing?.Created_By || actorName,
     'Created_By_Role': existing?.Created_By_Role || actorRole,
@@ -678,11 +670,11 @@ export function saveDeviationToDb(
     INSERT OR REPLACE INTO deviations (
       Entry_ID, Key, Level, Mini_Factory, Product_Number, Product_Name,
       Category_4M, Issues, Action_Taken, Responsible, Target_Date,
-      Recoverable, Escalation, Status, Updated_At,
+      Recoverable, Escalation, Status, Updated_At, Report_Date,
       Shift, Entry_Date, Workflow_Status, Created_By, Created_By_Role,
       Supervisor_By, Supervisor_Remark, Coordinator_Decision, Coordinator_By, Coordinator_Remark,
       MF_Manager_By, MF_Manager_Remark, Plant_Head_By, Plant_Head_Remark, Op_Head_By, Op_Head_Remark
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     rec['Entry_ID'],
     rec['Key'],
@@ -699,6 +691,7 @@ export function saveDeviationToDb(
     rec['Escalation'],
     rec['Status'],
     rec['Updated At'],
+    rec['Report_Date'],
     rec['Shift'],
     rec['Entry_Date'],
     rec['Workflow_Status'],
@@ -1087,7 +1080,6 @@ export function saveShiftActualsToDb(
     downtime_mins?: number;
     team_leader?: string;
     remarks?: string;
-    is_unplanned?: boolean | number;
   }>,
   periodYm = DEFAULT_PERIOD_YM,
   actor?: { username: string; full_name: string; role: string }
@@ -1095,14 +1087,13 @@ export function saveShiftActualsToDb(
   const safeYm = normalizePeriodYm(periodYm);
   const pdb = getPeriodDb(safeYm);
   const now = new Date().toISOString();
-  const todayIso = getPlantTodayIso();
 
   const existingStmt = pdb.prepare('SELECT * FROM shift_actual_entries WHERE entry_key = ?');
   const upsertStmt = pdb.prepare(`
     INSERT INTO shift_actual_entries (
       entry_key, date, mf, line, part, name, shift, plan_qty, actual_qty, scrap_qty, downtime_mins,
-      team_leader, remarks, updated_at, workflow_status, submitted_by, is_unplanned, created_on_date
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      team_leader, remarks, updated_at, workflow_status, submitted_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(entry_key) DO UPDATE SET
       line = excluded.line,
       name = excluded.name,
@@ -1114,13 +1105,11 @@ export function saveShiftActualsToDb(
       remarks = excluded.remarks,
       updated_at = excluded.updated_at,
       workflow_status = excluded.workflow_status,
-      submitted_by = excluded.submitted_by,
-      is_unplanned = excluded.is_unplanned
+      submitted_by = excluded.submitted_by
   `);
 
   let savedCount = 0;
   let skippedLocked = 0;
-  let skippedPastDay = 0;
   const tx = pdb.transaction((items: typeof entries) => {
     for (const e of items) {
       const date = String(e.date || '').trim();
@@ -1128,13 +1117,6 @@ export function saveShiftActualsToDb(
       const part = String(e.part || '').trim();
       const shift = String(e.shift || '').trim().toUpperCase();
       if (!ISO_DATE_RE.test(date) || !mf || !part || !ALLOWED_SHIFTS.has(shift)) continue;
-
-      // Same-day edit guard for Team Leaders: editable only for today's date, locked once next day arrives
-      if (actor?.role === 'TEAM_LEADER' && date !== todayIso) {
-        skippedPastDay++;
-        continue;
-      }
-
       const entryKey = `${date}::${mf}::${part}::${shift}`;
       const prev = existingStmt.get(entryKey) as any;
 
@@ -1150,16 +1132,8 @@ export function saveShiftActualsToDb(
         nextStatus = 'PENDING_SUPERVISOR';
       }
 
-      const planQty = cleanNonNegNum(e.plan_qty);
-      const actualQty = cleanNonNegNum(e.actual_qty);
-      const scrapQty = cleanNonNegNum(e.scrap_qty);
-      const dtMins = cleanNonNegNum(e.downtime_mins);
-      const isUnplanned = (e.is_unplanned ? 1 : 0) || (prev?.is_unplanned ? 1 : 0) || (planQty <= 0 ? 1 : 0);
-      const createdOnDate = String(prev?.created_on_date || todayIso);
-
       const tlName = String(e.team_leader || actor?.full_name || prev?.team_leader || '').trim().slice(0, 80);
       const submitter = actor?.username || prev?.submitted_by || tlName;
-      const remText = String(e.remarks || '').trim().slice(0, 500);
 
       upsertStmt.run(
         entryKey,
@@ -1169,24 +1143,18 @@ export function saveShiftActualsToDb(
         part,
         String(e.name || part).trim(),
         shift,
-        planQty,
-        actualQty,
-        scrapQty,
-        dtMins,
+        cleanNonNegNum(e.plan_qty),
+        cleanNonNegNum(e.actual_qty),
+        cleanNonNegNum(e.scrap_qty),
+        cleanNonNegNum(e.downtime_mins),
         tlName,
-        remText,
+        String(e.remarks || '').trim().slice(0, 500),
         now,
         nextStatus,
-        submitter,
-        isUnplanned,
-        createdOnDate
+        submitter
       );
 
       if (actor) {
-        const tag = isUnplanned ? ' [Unplanned Part]' : '';
-        const changeNote = prev
-          ? `TL Qty: ${cleanNonNegNum(prev.actual_qty)} → ${actualQty} (Plan: ${planQty})${tag}${remText ? ` | ${remText}` : ''}`
-          : `TL Qty: ${actualQty} (Plan: ${planQty})${tag}${remText ? ` | ${remText}` : ''}`;
         recordWorkflowAudit(pdb, {
           item_type: 'SHIFT_ACTUAL',
           item_key: entryKey,
@@ -1196,11 +1164,11 @@ export function saveShiftActualsToDb(
           part,
           from_status: prev?.workflow_status || 'NEW',
           to_status: nextStatus,
-          action: prev ? 'EDITED_SHIFT_ENTRY' : (isUnplanned ? 'ADDED_UNPLANNED_ENTRY' : 'SUBMITTED_SHIFT_ENTRY'),
+          action: prev ? 'UPDATED_SHIFT_ENTRY' : 'SUBMITTED_SHIFT_ENTRY',
           actor_username: actor.username,
           actor_name: actor.full_name,
           actor_role: actor.role,
-          remark: changeNote.slice(0, 500),
+          remark: `Actual=${cleanNonNegNum(e.actual_qty)} / Plan=${cleanNonNegNum(e.plan_qty)}`,
         });
       }
 
@@ -1210,14 +1178,7 @@ export function saveShiftActualsToDb(
 
   tx(Array.isArray(entries) ? entries : []);
   updatePeriodStatsInRegistry(safeYm);
-  return {
-    ok: true,
-    saved_count: savedCount,
-    skipped_locked: skippedLocked,
-    skipped_past_day: skippedPastDay,
-    server_today: todayIso,
-    updated_at: now,
-  };
+  return { ok: true, saved_count: savedCount, skipped_locked: skippedLocked, updated_at: now };
 }
 
 export function applyWorkflowTransition(
@@ -1462,51 +1423,8 @@ export function applyWorkflowTransition(
     remark,
   });
 
-  try {
-    exportDeviationsDbToExcel(safeYm);
-  } catch (err) {
-    console.warn('[DB] Non-fatal Excel export warning after 4M workflow update:', err);
-  }
+  exportDeviationsDbToExcel(safeYm);
   return { ok: true, from_status: fromStatus, to_status: toStatus };
-}
-
-export function applyBulkWorkflowTransitions(
-  items: Array<{ item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M'; item_key: string }>,
-  action: string,
-  remark: string,
-  actor: { username: string; full_name: string; role: string; assigned_mf: string; assigned_shift: string },
-  periodYm = DEFAULT_PERIOD_YM
-): { ok: boolean; updated_count: number; failed_count: number; errors: string[] } {
-  const safeYm = normalizePeriodYm(periodYm);
-  let updatedCount = 0;
-  let failedCount = 0;
-  const errors: string[] = [];
-
-  for (const it of items) {
-    const res = applyWorkflowTransition(
-      {
-        item_type: it.item_type,
-        item_key: it.item_key,
-        action,
-        remark,
-      },
-      actor,
-      safeYm
-    );
-    if (res.ok) {
-      updatedCount++;
-    } else {
-      failedCount++;
-      if (res.error && errors.length < 5) errors.push(res.error);
-    }
-  }
-
-  return {
-    ok: updatedCount > 0,
-    updated_count: updatedCount,
-    failed_count: failedCount,
-    errors,
-  };
 }
 
 export function saveCrmRolloverToDb(
