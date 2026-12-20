@@ -621,14 +621,100 @@ export function saveDeviationToDb(
   const actorName = actor?.full_name || existing?.Created_By || '';
 
   const shiftVal = String(entry['Shift'] || existing?.Shift || 'ALL').trim().toUpperCase();
+  const normalizedShift = ['A', 'B', 'C'].includes(shiftVal) ? shiftVal : 'ALL';
   const entryDateVal = String(entry['Entry_Date'] || existing?.Entry_Date || '').trim();
   const reportDateVal = String(entry['Report_Date'] || existing?.Report_Date || entryDateVal || '').trim();
+  const effectiveEntryDate = entryDateVal || reportDateVal;
+
+  const miniFactoryVal = String(entry['Mini Factory'] || existing?.Mini_Factory || '').trim();
+  const productNoVal = String(entry['Product Number'] || existing?.Product_Number || '').trim();
+  const cat4mVal = String(entry['4M Category'] || existing?.Category_4M || 'Machine').trim();
+  const issuesVal = String(entry['Issues'] || '').trim();
+  const actionTakenVal = String(entry['Action Taken'] || '').trim();
+
+  // Team Leaders may submit a 4M entry only once unless it is returned or rejected for rework
+  const tlEditableStatuses = new Set(['', 'RETURNED_TO_TL', 'REJECTED_BY_COORDINATOR']);
+  if (existing && actorRole === 'TEAM_LEADER' && !tlEditableStatuses.has(String(existing.Workflow_Status || ''))) {
+    return {
+      ok: false,
+      error: 'This 4M entry has already been submitted and cannot be submitted again unless returned or rejected.',
+    };
+  }
+
   let wfStatus = existing?.Workflow_Status || defaultWorkflowStatusForRole(actorRole);
   if (existing && actorRole === 'TEAM_LEADER' && (existing.Workflow_Status === 'RETURNED_TO_TL' || existing.Workflow_Status === 'REJECTED_BY_COORDINATOR')) {
     wfStatus = 'PENDING_SUPERVISOR';
   }
   if (actorRole === 'MF_MANAGER' && entry['mf_manager_submit']) {
     wfStatus = 'PENDING_PLANT_HEAD';
+  }
+
+  // Prevent accidental duplicate submissions when creating a new 4M entry
+  if (!existing) {
+    const dup = pdb.prepare(`
+      SELECT * FROM deviations
+      WHERE Mini_Factory = ?
+        AND Shift = ?
+        AND Product_Number = ?
+        AND Category_4M = ?
+        AND Issues = ?
+        AND Action_Taken = ?
+        AND Entry_Date = ?
+        AND Created_By = ?
+        AND Workflow_Status = ?
+      ORDER BY rowid DESC
+      LIMIT 1
+    `).get(
+      miniFactoryVal,
+      normalizedShift,
+      productNoVal,
+      cat4mVal,
+      issuesVal,
+      actionTakenVal,
+      effectiveEntryDate,
+      actorName,
+      wfStatus
+    ) as any;
+    if (dup) {
+      return {
+        ok: true,
+        duplicate_prevented: true,
+        record: {
+          'Entry_ID': dup.Entry_ID || '',
+          'Key': dup.Key || '',
+          'Level': dup.Level || 'PART',
+          'Mini Factory': dup.Mini_Factory || '',
+          'Product Number': dup.Product_Number || '',
+          'Product Name': dup.Product_Name || '',
+          '4M Category': dup.Category_4M || '',
+          'Issues': dup.Issues || '',
+          'Action Taken': dup.Action_Taken || '',
+          'Responsible': dup.Responsible || '',
+          'Target Date': dup.Target_Date || '',
+          'Recoverable': dup.Recoverable || 'Yes',
+          'Escalation': dup.Escalation || 'None',
+          'Status': dup.Status || 'Open',
+          'Updated At': dup.Updated_At || '',
+          'Report_Date': dup.Report_Date || dup.Entry_Date || '',
+          'Shift': dup.Shift || 'ALL',
+          'Entry_Date': dup.Entry_Date || '',
+          'Workflow_Status': dup.Workflow_Status || wfStatus,
+          'Created_By': dup.Created_By || '',
+          'Created_By_Role': dup.Created_By_Role || '',
+          'Supervisor_By': dup.Supervisor_By || '',
+          'Supervisor_Remark': dup.Supervisor_Remark || '',
+          'Coordinator_Decision': dup.Coordinator_Decision || '',
+          'Coordinator_By': dup.Coordinator_By || '',
+          'Coordinator_Remark': dup.Coordinator_Remark || '',
+          'MF_Manager_By': dup.MF_Manager_By || '',
+          'MF_Manager_Remark': dup.MF_Manager_Remark || '',
+          'Plant_Head_By': dup.Plant_Head_By || '',
+          'Plant_Head_Remark': dup.Plant_Head_Remark || '',
+          'Op_Head_By': dup.Op_Head_By || '',
+          'Op_Head_Remark': dup.Op_Head_Remark || '',
+        },
+      };
+    }
   }
 
   const rec = {
@@ -1306,7 +1392,7 @@ export function applyWorkflowTransition(
       }
       updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, mf_manager_by = ?, mf_manager_at = ?, mf_manager_remark = ?, updated_at = ? WHERE entry_key = ?';
       updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
-    } else if (actor.role === 'PLANT_HEAD') {
+    } else if (actor.role === 'PLANT_HEAD' || actor.role === 'DATA_ADMIN') {
       if (action === 'APPROVE_TO_OP_HEAD') {
         toStatus = 'PENDING_OPERATION_HEAD';
       } else if (action === 'FINAL_APPROVE') {
@@ -1314,19 +1400,9 @@ export function applyWorkflowTransition(
       } else if (action === 'RETURN') {
         toStatus = 'PENDING_MF_MANAGER';
       } else {
-        return { ok: false, error: 'Plant Head can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
+        return { ok: false, error: 'Role can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
       }
       updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, plant_head_by = ?, plant_head_at = ?, plant_head_remark = ?, updated_at = ? WHERE entry_key = ?';
-      updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
-    } else if (actor.role === 'OPERATION_HEAD') {
-      if (action === 'FINAL_APPROVE') {
-        toStatus = 'APPROVED_OPERATION_HEAD';
-      } else if (action === 'RETURN') {
-        toStatus = 'PENDING_PLANT_HEAD';
-      } else {
-        return { ok: false, error: 'Operation Head can FINAL_APPROVE or RETURN.' };
-      }
-      updateSql = 'UPDATE shift_actual_entries SET workflow_status = ?, op_head_by = ?, op_head_at = ?, op_head_remark = ?, updated_at = ? WHERE entry_key = ?';
       updateVals = [toStatus, actor.full_name, now, remark, now, itemKey];
     } else {
       return { ok: false, error: 'Your role cannot approve workflow items.' };
@@ -1418,20 +1494,13 @@ export function applyWorkflowTransition(
       nowShort,
       itemKey
     );
-  } else if (actor.role === 'PLANT_HEAD') {
+  } else if (actor.role === 'PLANT_HEAD' || actor.role === 'DATA_ADMIN') {
     if (action === 'APPROVE_TO_OP_HEAD') toStatus = 'PENDING_OPERATION_HEAD';
     else if (action === 'FINAL_APPROVE') toStatus = 'APPROVED_OPERATION_HEAD';
     else if (action === 'RETURN') toStatus = 'PENDING_MF_MANAGER';
-    else return { ok: false, error: 'Plant Head can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
+    else return { ok: false, error: 'Role can APPROVE_TO_OP_HEAD, FINAL_APPROVE, or RETURN.' };
     pdb.prepare(
       'UPDATE deviations SET Workflow_Status = ?, Plant_Head_By = ?, Plant_Head_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
-    ).run(toStatus, actor.full_name, remark, nowShort, itemKey);
-  } else if (actor.role === 'OPERATION_HEAD') {
-    if (action === 'FINAL_APPROVE') toStatus = 'APPROVED_OPERATION_HEAD';
-    else if (action === 'RETURN') toStatus = 'PENDING_PLANT_HEAD';
-    else return { ok: false, error: 'Operation Head can FINAL_APPROVE or RETURN.' };
-    pdb.prepare(
-      'UPDATE deviations SET Workflow_Status = ?, Op_Head_By = ?, Op_Head_Remark = ?, Updated_At = ? WHERE Entry_ID = ?'
     ).run(toStatus, actor.full_name, remark, nowShort, itemKey);
   } else {
     return { ok: false, error: 'Your role cannot perform workflow actions on 4M deviations.' };

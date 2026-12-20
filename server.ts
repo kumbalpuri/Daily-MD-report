@@ -54,6 +54,16 @@ import {
   type SafeUser,
   type UserRole,
 } from './server/auth.ts';
+import {
+  getDataHubCatalog,
+  readDatasetForPeriod,
+  writeDatasetForPeriod,
+  buildTemplateWorkbookBuffer,
+  canUserEditDataset,
+  canUserBulkUploadFolder,
+  getDatasetIdForUploadTarget,
+  getDatasetSpec,
+} from './server/dataHub.ts';
 
 declare global {
   namespace Express {
@@ -278,12 +288,12 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // User Directory & Credential Administration (Operation Head & Plant Head only)
-  app.get('/api/users', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (_req, res) => {
+  // User Directory & Credential Administration (V12: Data Admin only)
+  app.get('/api/users', requireAuth, requireRoles(['DATA_ADMIN']), (_req, res) => {
     res.json({ ok: true, users: listAllUsers() });
   });
 
-  app.post('/api/users/create', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (req, res) => {
+  app.post('/api/users/create', requireAuth, requireRoles(['DATA_ADMIN']), (req, res) => {
     try {
       const result = createUserAccount({
         username: String(req.body?.username || ''),
@@ -303,7 +313,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/users/update', requireAuth, requireRoles(['OPERATION_HEAD', 'PLANT_HEAD']), (req, res) => {
+  app.post('/api/users/update', requireAuth, requireRoles(['DATA_ADMIN']), (req, res) => {
     try {
       const result = updateUserPasswordOrStatus({
         user_id: String(req.body?.user_id || ''),
@@ -339,7 +349,7 @@ async function startServer() {
   app.post(
     '/api/periods/create',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const rawPeriod = String(req.body?.period || '').trim();
@@ -373,46 +383,51 @@ async function startServer() {
   // ==========================================================================
   // 2. 4M Deviation & Escalation Register CRUD (Role & MF Scope Enforced)
   // ==========================================================================
-  app.post('/api/save_4m', requireAuth, (req, res) => {
-    try {
-      const user = req.authUser!;
-      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
-      const entry = { ...(req.body || {}) };
-      const targetMf = String(entry['Mini Factory'] || '').trim();
+  app.post(
+    '/api/save_4m',
+    requireAuth,
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'SHIFT_SUPERVISOR', 'TEAM_LEADER']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const entry = { ...(req.body || {}) };
+        const targetMf = String(entry['Mini Factory'] || '').trim();
 
-      // Enforce MF ownership for MF-scoped roles
-      if (['TEAM_LEADER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
-        if (!mfMatches(user.assigned_mf, targetMf)) {
-          res.status(403).json({ ok: false, error: `You can only log/edit 4M issues for ${user.assigned_mf}.` });
+        // Enforce MF ownership for MF-scoped roles
+        if (['TEAM_LEADER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+          if (!mfMatches(user.assigned_mf, targetMf)) {
+            res.status(403).json({ ok: false, error: `You can only log/edit 4M issues for ${user.assigned_mf}.` });
+            return;
+          }
+          entry['Mini Factory'] = user.assigned_mf;
+        }
+        // Enforce Shift attribution for shift-scoped roles
+        if (user.role === 'TEAM_LEADER' || user.role === 'SHIFT_SUPERVISOR') {
+          entry['Shift'] = user.assigned_shift;
+        }
+
+        const result = saveDeviationToDb(entry, periodYm, {
+          username: user.username,
+          full_name: user.full_name,
+          role: user.role,
+        });
+        if (!result.ok) {
+          res.status(400).json(result);
           return;
         }
-        entry['Mini Factory'] = user.assigned_mf;
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ...result, deviations: payload.deviations, payload });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error saving 4M entry' });
       }
-      // Enforce Shift attribution for shift-scoped roles
-      if (user.role === 'TEAM_LEADER' || user.role === 'SHIFT_SUPERVISOR') {
-        entry['Shift'] = user.assigned_shift;
-      }
-
-      const result = saveDeviationToDb(entry, periodYm, {
-        username: user.username,
-        full_name: user.full_name,
-        role: user.role,
-      });
-      if (!result.ok) {
-        res.status(400).json(result);
-        return;
-      }
-      const payload = buildScopedDataForUser(periodYm, user);
-      res.json({ ...result, deviations: payload.deviations, payload });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || 'Error saving 4M entry' });
     }
-  });
+  );
 
   app.post(
     '/api/delete_4m',
     requireAuth,
-    requireRoles(['PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD', 'PRODUCTION_COORDINATOR', 'MF_MANAGER']),
     (req, res) => {
       try {
         const user = req.authUser!;
@@ -442,7 +457,7 @@ async function startServer() {
   app.post(
     '/api/workflow/action',
     requireAuth,
-    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const user = req.authUser!;
@@ -500,7 +515,7 @@ async function startServer() {
   app.post(
     '/api/workflow/bulk-action',
     requireAuth,
-    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const user = req.authUser!;
@@ -572,7 +587,7 @@ async function startServer() {
   app.post(
     '/api/save_callout',
     requireAuth,
-    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
@@ -587,7 +602,7 @@ async function startServer() {
   app.post(
     '/api/delete_callout',
     requireAuth,
-    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
@@ -601,12 +616,12 @@ async function startServer() {
   );
 
   // ==========================================================================
-  // 4. Manpower Chronic Absenteeism HR / Supervisor Action CRUD
+  // 4. Manpower Chronic Absenteeism HR / Supervisor Action CRUD (V7 = W)
   // ==========================================================================
   app.post(
     '/api/save_manpower_action',
     requireAuth,
-    requireRoles(['SHIFT_SUPERVISOR', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
@@ -619,17 +634,17 @@ async function startServer() {
   );
 
   // ==========================================================================
-  // 5. Compute & Store CRM Weekly Rollover Output directly in SQLite DB
+  // 5. Compute & Store CRM Weekly Rollover Output directly in SQLite DB (A2)
   // ==========================================================================
   app.post(
     '/api/crm/run_rollover',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
         const refDate = req.body?.ref_date ? String(req.body.ref_date).trim() : undefined;
-        const resRollover = computeAndStoreCrmRollover(periodYm, refDate);
+        const resRollover = computeAndStoreCrmRollover(periodYm, refDate, 'MANUAL');
         const payload = buildScopedDataForUser(periodYm, req.authUser!);
         res.json({ ok: true, stored_in_db: true, rollover: resRollover, payload });
       } catch (e: any) {
@@ -639,12 +654,12 @@ async function startServer() {
   );
 
   // ==========================================================================
-  // 5B. Production Planner APIs (Production Coordinator / MF Mgr / Plant / Op Head)
+  // 5B. Production Planner APIs (Production Plan now managed in Data Hub)
   // ==========================================================================
   app.post(
     '/api/planner/save',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const user = req.authUser!;
@@ -663,7 +678,7 @@ async function startServer() {
         }
         const saveRes = saveDailyPlanEntriesToDb(rows, periodYm, 'MANUAL');
         syncMergedProductionPlanToExcel(periodYm);
-        computeAndStoreCrmRollover(periodYm);
+        computeAndStoreCrmRollover(periodYm, undefined, 'AUTO_PLAN_UPDATE');
         const payload = buildScopedDataForUser(periodYm, user);
         res.json({ ok: true, saved_count: saveRes.saved_count, payload });
       } catch (e: any) {
@@ -676,7 +691,7 @@ async function startServer() {
   app.post(
     '/api/planner/delete',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PLANT_HEAD']),
     (req, res) => {
       try {
         const user = req.authUser!;
@@ -711,7 +726,7 @@ async function startServer() {
   app.post(
     '/api/planner/upload',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PLANT_HEAD']),
     (req, res) => {
       uploadMemory.single('file')(req, res, (mulErr: any) => {
         if (mulErr) {
@@ -758,18 +773,15 @@ async function startServer() {
   );
 
   // ==========================================================================
-  // 5C. Team Leader Shift Production Entry API (Strict MF & Shift Ownership)
+  // 5C. Team Leader Shift Production Entry API (V10: W for Data Admin, Plant Head, Coordinator, MF Mgr, Shift Sup, TL)
   // ==========================================================================
-  app.post('/api/team_leader/save', requireAuth, (req, res) => {
+  app.post(
+    '/api/team_leader/save',
+    requireAuth,
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'SHIFT_SUPERVISOR', 'TEAM_LEADER']),
+    (req, res) => {
     try {
       const user = req.authUser!;
-      if (user.role === 'SHIFT_SUPERVISOR') {
-        res.status(403).json({
-          ok: false,
-          error: 'Shift Supervisor has verify-only access and cannot add or edit shift production entries.',
-        });
-        return;
-      }
 
       const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
       const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
@@ -840,12 +852,30 @@ async function startServer() {
   app.get(
     '/api/input_files',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'PLANT_HEAD']),
     (req, res) => {
       try {
+        const user = req.authUser!;
         const periodYm = normalizePeriodYm(req.query.period);
         const status = buildInputFilesStatus(periodYm);
-        res.json(status);
+        const catalog = getDataHubCatalog(periodYm, user);
+        const allowedStd = (status.standard_inputs || []).filter((s: any) => Boolean(catalog.file_permissions[s.id]));
+        const allowedMp = (status.manpower_units || []).filter((u: any) => {
+          const id = u.unit === 'Machining' ? 'mp_mc' : `mp_${String(u.unit || '').toLowerCase()}`;
+          return Boolean(catalog.file_permissions[id]);
+        });
+        const allowedFiles = (status.files || []).filter((f: any) => {
+          const dsId = getDatasetIdForUploadTarget(f.relPath || f.name);
+          return Boolean(dsId && canUserEditDataset(user, dsId));
+        });
+        res.json({
+          ...status,
+          standard_inputs: allowedStd,
+          manpower_units: allowedMp,
+          files: allowedFiles,
+          can_bulk_upload: catalog.can_bulk_upload,
+          file_permissions: catalog.file_permissions,
+        });
       } catch (e: any) {
         res.status(500).json({ error: e?.message || 'Failed to list Input folder' });
       }
@@ -855,7 +885,7 @@ async function startServer() {
   app.post(
     '/api/upload_input_files',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'PLANT_HEAD']),
     (req, res) => {
       uploadMemory.array('files', 250)(req, res, (mulErr: any) => {
         if (mulErr) {
@@ -866,6 +896,16 @@ async function startServer() {
           return;
         }
         try {
+          const user = req.authUser!;
+          const isBulk = String(req.body?.isBulk || '').toLowerCase() === 'true';
+          if (isBulk && !canUserBulkUploadFolder(user)) {
+            res.status(403).json({
+              ok: false,
+              error: 'Bulk Input Folder upload is restricted to Data Admin and Plant Head.',
+            });
+            return;
+          }
+
           const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
           registerPeriodInRegistry(periodYm);
           const { periodDir } = getPeriodPaths(periodYm);
@@ -883,6 +923,7 @@ async function startServer() {
           const uploadedFiles = (req.files as Express.Multer.File[]) || [];
           const matchedSaved: Array<{ original: string; savedAs: string; category: string }> = [];
           const skippedFiles: Array<{ original: string; reason: string }> = [];
+          let deniedCount = 0;
 
           uploadedFiles.forEach((file, idx) => {
             const relPath = relPaths[idx] || file.originalname || '';
@@ -891,6 +932,16 @@ async function startServer() {
               skippedFiles.push({
                 original: path.basename(file.originalname || relPath),
                 reason: match.reason || 'Filename does not match requirement',
+              });
+              return;
+            }
+
+            const datasetId = getDatasetIdForUploadTarget(match.relDest);
+            if (!datasetId || !canUserEditDataset(user, datasetId)) {
+              deniedCount++;
+              skippedFiles.push({
+                original: path.basename(file.originalname || relPath),
+                reason: `Not authorized for role ${user.role_label}${user.assigned_mf !== 'ALL' ? ` (${user.assigned_mf})` : ''}`,
               });
               return;
             }
@@ -912,6 +963,15 @@ async function startServer() {
             });
           });
 
+          if (matchedSaved.length === 0 && deniedCount > 0) {
+            res.status(403).json({
+              ok: false,
+              error: `Access denied: ${user.role_label} is not authorized to upload the selected file(s).`,
+              skipped: skippedFiles,
+            });
+            return;
+          }
+
           if (matchedSaved.some((m) => m.savedAs.toLowerCase().includes('executive_4m_deviation_log'))) {
             syncDeviationsFromExcelToDb(periodYm);
           }
@@ -920,8 +980,18 @@ async function startServer() {
             importUploadedProductionPlanToDb(periodYm);
           }
 
-          computeAndStoreCrmRollover(periodYm);
-          const payload = buildScopedDataForUser(periodYm, req.authUser!);
+          const hasMb51Upload = matchedSaved.some((m) => m.savedAs.toLowerCase().includes('mb51'));
+          const hasCalUpload = matchedSaved.some((m) => m.savedAs.toLowerCase().includes('calendar'));
+          const hasCrmUpload = matchedSaved.some((m) => m.savedAs.toLowerCase().includes('crm'));
+          const rolloverTrigger = hasMb51Upload
+            ? 'AUTO_MB51_UPLOAD'
+            : hasCalUpload
+              ? 'AUTO_CALENDAR_UPDATE'
+              : hasCrmUpload
+                ? 'AUTO_CRM_UPLOAD'
+                : 'SYSTEM';
+          const crmRes = computeAndStoreCrmRollover(periodYm, undefined, rolloverTrigger);
+          const payload = buildScopedDataForUser(periodYm, user);
           const folderStatus = buildInputFilesStatus(periodYm);
 
           res.json({
@@ -931,6 +1001,7 @@ async function startServer() {
             skipped_count: skippedFiles.length,
             uploaded: matchedSaved,
             skipped: skippedFiles,
+            crm_rollover: crmRes?.meta || null,
             folder_status: folderStatus,
             payload,
           });
@@ -942,17 +1013,221 @@ async function startServer() {
     }
   );
 
+  // ==========================================================================
+  // 6B. Role-Based Data Entry Hub APIs (Direct Form Entry + Single Upload + Templates)
+  // ==========================================================================
+  app.get('/api/data-hub/catalog', requireAuth, (req, res) => {
+    try {
+      const periodYm = normalizePeriodYm(req.query.period);
+      res.json({ ok: true, ...getDataHubCatalog(periodYm, req.authUser!) });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to load data hub catalog' });
+    }
+  });
+
+  app.get('/api/data-hub/dataset', requireAuth, (req, res) => {
+    try {
+      const user = req.authUser!;
+      const periodYm = normalizePeriodYm(req.query.period);
+      const id = String(req.query.id || '').trim();
+      const sheet = req.query.sheet ? String(req.query.sheet).trim() : undefined;
+      const spec = getDatasetSpec(id);
+      if (!spec) {
+        res.status(404).json({ ok: false, error: 'Dataset not found.' });
+        return;
+      }
+      if (!canUserEditDataset(user, id)) {
+        res.status(403).json({
+          ok: false,
+          error: `Access denied: ${user.role_label} is not authorized to view or edit ${spec.title}.`,
+        });
+        return;
+      }
+      const dataset = readDatasetForPeriod(periodYm, id, sheet);
+      res.json({
+        ok: true,
+        canEdit: true,
+        canUpload: true,
+        dataset,
+      });
+    } catch (e: any) {
+      console.error('[API /api/data-hub/dataset] Error:', e);
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to read dataset' });
+    }
+  });
+
+  app.post('/api/data-hub/dataset/save', requireAuth, (req, res) => {
+    try {
+      const user = req.authUser!;
+      const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+      const id = String(req.body?.id || '').trim();
+      const spec = getDatasetSpec(id);
+      if (!spec) {
+        res.status(404).json({ ok: false, error: 'Dataset not found.' });
+        return;
+      }
+      if (!canUserEditDataset(user, id)) {
+        res.status(403).json({
+          ok: false,
+          error: `Access denied: ${user.role_label} cannot modify ${spec.title}.`,
+        });
+        return;
+      }
+      const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+      if (rows.length > 5000) {
+        res.status(400).json({ ok: false, error: 'Too many rows in one save request (max 5000).' });
+        return;
+      }
+      registerPeriodInRegistry(periodYm);
+      const sheet = req.body?.sheet ? String(req.body.sheet).trim() : undefined;
+      const dateCols = Array.isArray(req.body?.dateCols) ? req.body.dateCols.map((d: any) => String(d)) : undefined;
+      const mode = req.body?.mode === 'replace' ? 'replace' : 'upsert';
+      const result = writeDatasetForPeriod(periodYm, id, rows, { sheet, dateCols, mode });
+      updatePeriodStatsInRegistry(periodYm);
+      const dataset = readDatasetForPeriod(periodYm, id, sheet);
+      const payload = buildScopedDataForUser(periodYm, user);
+      res.json({
+        ok: true,
+        saved_count: result.savedCount,
+        crm_rollover: (result as any).crmRollover || null,
+        dataset,
+        catalog: getDataHubCatalog(periodYm, user),
+        payload,
+      });
+    } catch (e: any) {
+      console.error('[API /api/data-hub/dataset/save] Error:', e);
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to save dataset' });
+    }
+  });
+
+  app.get('/api/data-hub/template', requireAuth, (req, res) => {
+    try {
+      const user = req.authUser!;
+      const periodYm = normalizePeriodYm(req.query.period);
+      const id = String(req.query.id || '').trim();
+      const spec = getDatasetSpec(id);
+      if (!spec) {
+        res.status(404).json({ ok: false, error: 'Dataset not found.' });
+        return;
+      }
+      if (!canUserEditDataset(user, id)) {
+        res.status(403).json({
+          ok: false,
+          error: `Access denied: ${user.role_label} is not authorized to access ${spec.fileName}.`,
+        });
+        return;
+      }
+      const { fileName, buffer } = buildTemplateWorkbookBuffer(periodYm, id);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName.replace(/["\r\n]/g, '')}"`);
+      res.send(buffer);
+    } catch (e: any) {
+      console.error('[API /api/data-hub/template] Error:', e);
+      res.status(500).json({ ok: false, error: e?.message || 'Failed to generate Excel template' });
+    }
+  });
+
+  app.post('/api/data-hub/upload', requireAuth, (req, res) => {
+    uploadMemory.single('file')(req, res, (mulErr: any) => {
+      if (mulErr) {
+        res.status(400).json({ ok: false, error: mulErr?.message || 'File upload error' });
+        return;
+      }
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const id = String(req.body?.id || req.query.id || '').trim();
+        const spec = getDatasetSpec(id);
+        if (!spec) {
+          res.status(404).json({ ok: false, error: 'Dataset not found.' });
+          return;
+        }
+        if (!canUserEditDataset(user, id)) {
+          res.status(403).json({
+            ok: false,
+            error: `Access denied: ${user.role_label} cannot upload ${spec.fileName}.`,
+          });
+          return;
+        }
+        const file = req.file as Express.Multer.File | undefined;
+        if (!file || !file.buffer || file.buffer.length === 0) {
+          res.status(400).json({ ok: false, error: 'Please select a valid Excel or CSV file.' });
+          return;
+        }
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!['.xlsx', '.xls', '.xlsm', '.csv'].includes(ext)) {
+          res.status(400).json({ ok: false, error: 'Only .xlsx, .xls, .xlsm, or .csv files are accepted.' });
+          return;
+        }
+        registerPeriodInRegistry(periodYm);
+        const { periodDir } = getPeriodPaths(periodYm);
+        let relDest = spec.relDest;
+        if (spec.isFolder && spec.mfScope) {
+          const safeName = path.basename(file.originalname || `${spec.mfScope}_Attendance.xlsx`).replace(/[^a-zA-Z0-9._\-\s]/g, '');
+          if (!safeName) {
+            res.status(400).json({ ok: false, error: 'Invalid filename.' });
+            return;
+          }
+          relDest = `${spec.relDest}/${safeName}`;
+        }
+        const resolvedDest = path.resolve(periodDir, relDest);
+        if (!resolvedDest.startsWith(periodDir + path.sep)) {
+          res.status(403).json({ ok: false, error: 'Invalid destination path.' });
+          return;
+        }
+        if (!fs.existsSync(path.dirname(resolvedDest))) {
+          fs.mkdirSync(path.dirname(resolvedDest), { recursive: true });
+        }
+        fs.writeFileSync(resolvedDest, file.buffer);
+
+        if (spec.id === 'prod_plan') {
+          importUploadedProductionPlanToDb(periodYm);
+        }
+        const triggerSrc =
+          spec.id === 'mb51'
+            ? 'AUTO_MB51_UPLOAD'
+            : spec.id === 'calendar'
+              ? 'AUTO_CALENDAR_UPDATE'
+              : spec.id === 'crm'
+                ? 'AUTO_CRM_UPLOAD'
+                : 'SYSTEM';
+        const crmRes = computeAndStoreCrmRollover(periodYm, undefined, triggerSrc);
+        updatePeriodStatsInRegistry(periodYm);
+
+        const dataset = readDatasetForPeriod(periodYm, id);
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({
+          ok: true,
+          file_name: path.basename(resolvedDest),
+          crm_rollover: crmRes?.meta || null,
+          dataset,
+          catalog: getDataHubCatalog(periodYm, user),
+          payload,
+        });
+      } catch (e: any) {
+        console.error('[API /api/data-hub/upload] Error:', e);
+        res.status(500).json({ ok: false, error: e?.message || 'Failed to upload Excel file' });
+      }
+    });
+  });
+
   app.get(
     '/api/download_input_file',
     requireAuth,
-    requireRoles(['PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'PLANT_HEAD', 'OPERATION_HEAD']),
+    requireRoles(['DATA_ADMIN', 'PRODUCTION_PLANNER', 'PRODUCTION_COORDINATOR', 'PLANT_HEAD']),
     (req, res) => {
       try {
+        const user = req.authUser!;
         const periodYm = normalizePeriodYm(req.query.period);
         const { periodDir } = getPeriodPaths(periodYm);
         const rel = String(req.query.path || req.query.name || '').trim();
         if (!rel) {
           res.status(400).send('Missing path query');
+          return;
+        }
+        const dsId = getDatasetIdForUploadTarget(rel);
+        if (!dsId || !canUserEditDataset(user, dsId)) {
+          res.status(403).send(`Access denied for role ${user.role_label}.`);
           return;
         }
         const resolvedPath = path.resolve(periodDir, rel);

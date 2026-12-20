@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { REGISTRY_DB_PATH } from './db.ts';
 
 export type UserRole =
+  | 'DATA_ADMIN'
   | 'TEAM_LEADER'
   | 'SHIFT_SUPERVISOR'
   | 'PRODUCTION_PLANNER'
@@ -12,6 +13,7 @@ export type UserRole =
   | 'OPERATION_HEAD';
 
 export const ALLOWED_ROLES = new Set<UserRole>([
+  'DATA_ADMIN',
   'TEAM_LEADER',
   'SHIFT_SUPERVISOR',
   'PRODUCTION_PLANNER',
@@ -22,6 +24,7 @@ export const ALLOWED_ROLES = new Set<UserRole>([
 ]);
 
 export const ROLE_LABELS: Record<UserRole, string> = {
+  DATA_ADMIN: 'Data Admin',
   TEAM_LEADER: 'Team Leader',
   SHIFT_SUPERVISOR: 'Shift Supervisor',
   PRODUCTION_PLANNER: 'Production Planner',
@@ -230,6 +233,7 @@ export function ensureDefaultTestAccounts() {
       );
     };
 
+    addAccount('data_admin', 'Data Admin', 'DATA_ADMIN', 'ALL');
     addAccount('op_head', 'Operation Head', 'OPERATION_HEAD', 'ALL');
     addAccount('plant_head', 'Plant Head', 'PLANT_HEAD', 'ALL');
     addAccount('planner', 'Production Planner', 'PRODUCTION_PLANNER', 'ALL');
@@ -250,13 +254,14 @@ export function ensureDefaultTestAccounts() {
 
 export function listLoginDropdownUsers() {
   const roleOrder: Record<UserRole, number> = {
-    OPERATION_HEAD: 1,
-    PLANT_HEAD: 2,
-    PRODUCTION_PLANNER: 3,
-    MF_MANAGER: 4,
-    PRODUCTION_COORDINATOR: 5,
-    SHIFT_SUPERVISOR: 6,
-    TEAM_LEADER: 7,
+    DATA_ADMIN: 1,
+    OPERATION_HEAD: 2,
+    PLANT_HEAD: 3,
+    PRODUCTION_PLANNER: 4,
+    MF_MANAGER: 5,
+    PRODUCTION_COORDINATOR: 6,
+    SHIFT_SUPERVISOR: 7,
+    TEAM_LEADER: 8,
   };
   const rows = authDb
     .prepare('SELECT username, full_name, role, assigned_mf, assigned_shift FROM users WHERE is_active = 1')
@@ -422,6 +427,8 @@ export function bootstrapFirstRunAdmin(input: {
       }
       // Plant Head
       addSeed('plant_head', 'Plant Head', 'PLANT_HEAD', 'ALL', 'ALL');
+      // Data Admin
+      addSeed('data_admin', 'Data Admin', 'DATA_ADMIN', 'ALL', 'ALL');
     }
   });
 
@@ -577,8 +584,12 @@ export function createUserAccount(input: {
   if (!ALLOWED_ROLES.has(role)) {
     return { ok: false, error: 'Invalid role selected.' };
   }
-  if (password.length < 6) {
+  const passwordRequired = isPasswordRequiredMode();
+  if (passwordRequired && password.length < 6) {
     return { ok: false, error: 'Password must be at least 6 characters.' };
+  }
+  if (!passwordRequired && password && password.length < 6) {
+    return { ok: false, error: 'Password must be at least 6 characters if provided.' };
   }
 
   const scope = validateRoleScope(role, input.assigned_mf || 'ALL', input.assigned_shift || 'ALL');
@@ -591,7 +602,8 @@ export function createUserAccount(input: {
 
   const now = new Date().toISOString();
   const uid = `USR_${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-  const cred = hashPassword(password);
+  const effectivePassword = password || crypto.randomBytes(24).toString('hex');
+  const cred = hashPassword(effectivePassword);
   authDb.prepare(`
     INSERT INTO users (
       user_id, username, full_name, role, assigned_mf, assigned_shift,

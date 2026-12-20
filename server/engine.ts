@@ -16,6 +16,7 @@ import {
   getShiftActualsFromDb,
   getWorkflowAuditLogFromDb,
   saveCrmRolloverToDb,
+  getCrmRolloverFromDb,
   saveDashboardSnapshotToDb,
   getPeriodDbSummary,
   listAllPeriods,
@@ -302,7 +303,11 @@ function findCrmHeaderAndCols(aoa: any[][]) {
   return { hdrIdx: null, partCol: null, descCol: null, rowTypeCol: null, wkCols: {} as Record<number, number> };
 }
 
-export function computeAndStoreCrmRollover(periodYm = DEFAULT_PERIOD_YM, refDateIso?: string) {
+export function computeAndStoreCrmRollover(
+  periodYm = DEFAULT_PERIOD_YM,
+  refDateIso?: string,
+  triggerSource: 'AUTO_MB51_UPLOAD' | 'AUTO_MB51_SAVE' | 'AUTO_CALENDAR_UPDATE' | 'AUTO_CRM_UPLOAD' | 'AUTO_PLAN_UPDATE' | 'MANUAL' | 'SYSTEM' = 'SYSTEM'
+) {
   const { periodYm: safeYm, periodDir } = getPeriodPaths(periodYm);
   const fCrm = resolveExactFile(periodDir, EXACT_FILES.crm, false);
   const fCal = resolveExactFile(periodDir, EXACT_FILES.calendar, false);
@@ -319,10 +324,19 @@ export function computeAndStoreCrmRollover(periodYm = DEFAULT_PERIOD_YM, refDate
   calRecords.forEach((c) => {
     dateToWeek[c.date] = c.week_no;
   });
-  let currentWeek = dateToWeek[todayIso] || 1;
-  if (!(todayIso in dateToWeek)) {
-    const prior = calRecords.filter((c) => c.date <= todayIso);
-    currentWeek = prior.length ? prior[prior.length - 1].week_no : calRecords[0].week_no;
+  const calSorted = [...calRecords].filter((c) => c.week_no > 0).sort((a, b) => a.date.localeCompare(b.date));
+  const minCalDate = calSorted[0].date;
+  const maxCalDate = calSorted[calSorted.length - 1].date;
+  let currentWeek = dateToWeek[todayIso] || 0;
+  if (!currentWeek) {
+    if (todayIso < minCalDate) {
+      currentWeek = Math.min(...calSorted.map((c) => c.week_no));
+    } else if (todayIso > maxCalDate) {
+      currentWeek = Math.max(...calSorted.map((c) => c.week_no)) + 1;
+    } else {
+      const prior = calSorted.filter((c) => c.date <= todayIso);
+      currentWeek = prior.length ? prior[prior.length - 1].week_no : Math.min(...calSorted.map((c) => c.week_no));
+    }
   }
 
   const mb51Rows = mb51RowsAll;
@@ -468,11 +482,23 @@ export function computeAndStoreCrmRollover(periodYm = DEFAULT_PERIOD_YM, refDate
     summaryRows.push(rowSummary);
   }
 
+  const rolloverWeeks = allWeeks.filter((w) => w < currentWeek);
+  const rolledOver = rolloverWeeks.length > 0;
+  const activeWkStr = `WK0${currentWeek}`;
+  const decisionNote = rolledOver
+    ? `Calendar week ${activeWkStr} (${formatIsoToShort(todayIso)}) — Auto-rolled over delta from ${rolloverWeeks.map((w) => `WK0${w}`).join(', ')} into ${activeWkStr}.`
+    : `Calendar week ${activeWkStr} (${formatIsoToShort(todayIso)}) — Week 1 active; no prior week rollover required yet.`;
+
   // Store CRM Weekly Rollover output directly in the month's SQLite database (no XLSX file generated)
   const rolloverMeta = {
     period_ym: safeYm,
     today_date: todayIso,
     active_week: currentWeek,
+    rolled_over: rolledOver,
+    rollover_weeks: rolloverWeeks,
+    trigger_source: triggerSource,
+    auto_decision: rolledOver ? 'ROLLOVER_APPLIED' : 'WEEK_1_BASE',
+    decision_note: decisionNote,
     weeks: allWeeks.map((w) => ({
       week_no: w,
       range: wkDateRanges[w] || '',
@@ -1133,7 +1159,21 @@ function buildCrmRolloverPayload(
     }
   });
 
-  const cutoffWeek = (defaultCutoffIso && dateToWeek[defaultCutoffIso]) ? dateToWeek[defaultCutoffIso] : 1;
+  const calSorted = [...calRecords].filter((c) => c.week_no > 0).sort((a, b) => a.date.localeCompare(b.date));
+  const minCalDate = calSorted.length ? calSorted[0].date : defaultCutoffIso;
+  const maxCalDate = calSorted.length ? calSorted[calSorted.length - 1].date : defaultCutoffIso;
+  let cutoffWeek = (defaultCutoffIso && dateToWeek[defaultCutoffIso]) ? dateToWeek[defaultCutoffIso] : 0;
+  if (!cutoffWeek && calSorted.length) {
+    if (defaultCutoffIso < minCalDate) {
+      cutoffWeek = Math.min(...calSorted.map((c) => c.week_no));
+    } else if (defaultCutoffIso > maxCalDate) {
+      cutoffWeek = Math.max(...calSorted.map((c) => c.week_no)) + 1;
+    } else {
+      const prior = calSorted.filter((c) => c.date <= defaultCutoffIso);
+      cutoffWeek = prior.length ? prior[prior.length - 1].week_no : Math.min(...calSorted.map((c) => c.week_no));
+    }
+  }
+  if (!cutoffWeek) cutoffWeek = 1;
 
   const wb = XLSX.readFile(fCrm);
   const rawCrmItems: Array<{ line: string; part: string; desc: string; base_wk_plans: Record<number, number> }> = [];
@@ -1158,10 +1198,11 @@ function buildCrmRolloverPayload(
       }
       if (!currentPart) continue;
 
+      // Strictly read ONLY the 'Plan' row (skip 'Act' and 'CB') — matching crm1.py
       if (rowTypeCol !== null) {
-        if (rowType !== 'cb') continue;
+        if (rowType !== 'plan') continue;
       } else {
-        if (!row.some((v) => v !== null && String(v).trim().toLowerCase() === 'cb')) continue;
+        if (!row.some((v) => v !== null && String(v).trim().toLowerCase() === 'plan')) continue;
       }
 
       const baseWkPlans: Record<number, number> = {};
@@ -2256,6 +2297,14 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       weeks: crmFull.weeks,
       lines: crmFull.lines,
       rows: crmFull.rows,
+      rollover_meta: (() => {
+        try {
+          const saved = getCrmRolloverFromDb(safeYm);
+          return saved ? { ...saved.meta, updated_at: saved.updated_at } : null;
+        } catch {
+          return null;
+        }
+      })(),
     },
     daily_exec: {
       cutoff_date: defaultRefDate,
@@ -2287,123 +2336,72 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
 export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
   const full = buildStrictData(periodYm);
 
-  const emptyRmpm = { available: false, suppliers: [], weeks: [], part1: [], part2: [], solean: [], hyundai: [] };
-  const emptyCrm = { available: false, cutoff_date: full.meta.default_ref_date, cutoff_week: 1, weeks: [], lines: [], rows: [] };
   const emptyDailyExec = { cutoff_date: full.meta.default_ref_date, lines: [], part_daily: [], weekly: [], week_parts: [], crm_daily_act: [], calendar_weeks: [] };
-  const emptyManpower = { available: false, units: [], shifts: [], categories: [], dates: [], records: [], employees: [], requirements_by_month: {}, working_days_by_month: {} };
+  const canSeeMissingPrice = user.role === 'DATA_ADMIN' || user.role === 'PLANT_HEAD';
 
-  // 1. TEAM LEADER: ONLY their assigned Mini Factory & Shift Entry + Shift 4M logs
+  // 1. TEAM LEADER: Assigned Mini Factory & Shift — V10 (Team Leader Shift Entry) ONLY
   if (user.role === 'TEAM_LEADER') {
-    const scopedPlans = (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf));
-    const scopedActuals = (full.team_leader_actuals || []).filter(
-      (a: any) => mfMatches(user.assigned_mf, a.mf) && shiftMatches(user.assigned_shift, a.shift)
-    );
-    const scopedDevs = (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory']));
-    const scopedAudit = (full.workflow_audit_log || []).filter(
-      (l: any) => mfMatches(user.assigned_mf, l.mf) && (!l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift))
-    );
+    const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
     return {
       meta: { ...full.meta, minifactories: [user.assigned_mf] },
-      products: (full.products || [])
-        .filter((p: any) => mfMatches(user.assigned_mf, p.mf))
-        .map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
+      products: scopedProducts,
       daily_events: [],
-      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
-      deviations: scopedDevs,
+      daily_reconciliation: [],
+      deviations: (full.deviations || []).filter(
+        (d: any) => mfMatches(user.assigned_mf, d['Mini Factory']) && (!d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift))
+      ),
       callouts: [],
       manpower_actions: {},
-      planner_rows: scopedPlans,
-      team_leader_actuals: scopedActuals,
-      workflow_audit_log: scopedAudit,
-      rmpm: emptyRmpm,
-      crm: emptyCrm,
+      planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      team_leader_actuals: (full.team_leader_actuals || []).filter(
+        (a: any) => mfMatches(user.assigned_mf, a.mf) && shiftMatches(user.assigned_shift, a.shift)
+      ),
+      workflow_audit_log: [],
+      rmpm: { available: false, critical: [], other: [], summary: {} },
+      crm: { available: false, cutoff_date: '', cutoff_week: 1, weeks: [], lines: [], rows: [], rollover_meta: null },
       daily_exec: emptyDailyExec,
-      manpower: emptyManpower,
+      manpower: { available: false, units: [], records: [], employees: [] },
       missing_price_exceptions: [],
     };
   }
 
-  // 2. SHIFT SUPERVISOR: All Plant Mini Factories, strictly for their login-selected Shift (Verify-Only)
+  // 2. SHIFT SUPERVISOR: Plant-wide — V1/V7/V11(R), V3/V4/V10(W), V2/V5/V6/V8/V12/DataHub(No)
   if (user.role === 'SHIFT_SUPERVISOR') {
     const scopedActuals = (full.team_leader_actuals || []).filter((a: any) => shiftMatches(user.assigned_shift, a.shift));
     const scopedDevs = (full.deviations || []).filter((d: any) => !d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift));
     const scopedAudit = (full.workflow_audit_log || []).filter((l: any) => !l.shift || l.shift === 'ALL' || shiftMatches(user.assigned_shift, l.shift));
     return {
-      meta: full.meta,
-      products: (full.products || []).map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
-      daily_events: [],
-      daily_reconciliation: full.daily_reconciliation || [],
+      ...full,
       deviations: scopedDevs,
-      callouts: [],
-      manpower_actions: {},
-      planner_rows: full.planner_rows || [],
       team_leader_actuals: scopedActuals,
       workflow_audit_log: scopedAudit,
-      rmpm: emptyRmpm,
-      crm: emptyCrm,
-      daily_exec: emptyDailyExec,
-      manpower: emptyManpower,
+      rmpm: { available: false, critical: [], other: [], summary: {} },
+      crm: { available: false, cutoff_date: '', cutoff_week: 1, weeks: [], lines: [], rows: [], rollover_meta: null },
       missing_price_exceptions: [],
     };
   }
 
-  // 3. PRODUCTION PLANNER: Production Planner + CRM Rollover across Mini Factories
+  // 3. PRODUCTION PLANNER: Plant-wide — V1–V7, V10(R), V9(W), Data Hub(W), V8/V11/V12(No)
   if (user.role === 'PRODUCTION_PLANNER') {
     return {
-      meta: full.meta,
-      products: (full.products || []).map((p: any) => ({ part: p.part, name: p.name, mf: p.mf, line: p.line, daily_act: p.daily_act || {} })),
-      daily_events: [],
-      daily_reconciliation: full.daily_reconciliation || [],
-      deviations: [],
-      callouts: [],
-      manpower_actions: {},
-      planner_rows: full.planner_rows || [],
-      team_leader_actuals: [],
+      ...full,
       workflow_audit_log: [],
-      rmpm: emptyRmpm,
-      crm: full.crm,
-      daily_exec: emptyDailyExec,
-      manpower: emptyManpower,
       missing_price_exceptions: [],
     };
   }
 
-  // 4. PRODUCTION COORDINATOR: Strictly their assigned Mini Factory (Plan vs Actual + Planner + Accept/Reject)
+  // 4. PRODUCTION COORDINATOR: Assigned MF — V1/V2/V5/V6/V9/V11(R), V3/V4/V7/V10(W), V8/V12(No)
   if (user.role === 'PRODUCTION_COORDINATOR') {
     const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
     const scopedPartSet = new Set(scopedProducts.map((p: any) => p.part));
-    return {
-      meta: { ...full.meta, minifactories: [user.assigned_mf] },
-      products: scopedProducts,
-      daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
-      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
-      deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
-      callouts: [],
-      manpower_actions: {},
-      planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
-      team_leader_actuals: (full.team_leader_actuals || []).filter((a: any) => mfMatches(user.assigned_mf, a.mf)),
-      workflow_audit_log: (full.workflow_audit_log || []).filter((l: any) => mfMatches(user.assigned_mf, l.mf)),
-      rmpm: emptyRmpm,
-      crm: emptyCrm,
-      daily_exec: emptyDailyExec,
-      manpower: emptyManpower,
-      missing_price_exceptions: [],
-    };
-  }
-
-  // 5. MINI FACTORY MANAGER: Strictly their assigned Mini Factory (4M/Escalation/Recoverability, Plan vs Actual, Daily Update, Manpower)
-  if (user.role === 'MF_MANAGER') {
-    const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
-    const scopedPartSet = new Set(scopedProducts.map((p: any) => p.part));
-    const mp = full.manpower;
-    const scopedMp = mp && mp.available
+    const scopedMp = full.manpower && full.manpower.available
       ? {
-          ...mp,
-          units: (mp.units || []).filter((u: string) => mfMatches(user.assigned_mf, u)),
-          records: (mp.records || []).filter((r: any) => mfMatches(user.assigned_mf, r.unit)),
-          employees: (mp.employees || []).filter((e: any) => mfMatches(user.assigned_mf, e.unit)),
+          ...full.manpower,
+          units: (full.manpower.units || []).filter((u: string) => mfMatches(user.assigned_mf, u)),
+          records: (full.manpower.records || []).filter((r: any) => mfMatches(user.assigned_mf, r.unit)),
+          employees: (full.manpower.employees || []).filter((e: any) => mfMatches(user.assigned_mf, e.unit)),
         }
-      : emptyManpower;
+      : full.manpower;
     return {
       meta: { ...full.meta, minifactories: [user.assigned_mf] },
       products: scopedProducts,
@@ -2415,8 +2413,8 @@ export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
       planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
       team_leader_actuals: (full.team_leader_actuals || []).filter((a: any) => mfMatches(user.assigned_mf, a.mf)),
       workflow_audit_log: (full.workflow_audit_log || []).filter((l: any) => mfMatches(user.assigned_mf, l.mf)),
-      rmpm: emptyRmpm,
-      crm: emptyCrm,
+      rmpm: full.rmpm,
+      crm: full.crm,
       daily_exec: {
         ...full.daily_exec,
         part_daily: (full.daily_exec?.part_daily || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf)),
@@ -2428,6 +2426,45 @@ export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
     };
   }
 
-  // 6. PLANT HEAD & OPERATION HEAD: Full plant-wide executive visibility
-  return full;
+  // 5. MINI FACTORY MANAGER: Assigned MF — V1/V2/V5/V6/V9/V11(R), V3/V4/V7/V10(W), V8/V12(No)
+  if (user.role === 'MF_MANAGER') {
+    const scopedProducts = (full.products || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf));
+    const scopedPartSet = new Set(scopedProducts.map((p: any) => p.part));
+    const scopedMp = full.manpower && full.manpower.available
+      ? {
+          ...full.manpower,
+          units: (full.manpower.units || []).filter((u: string) => mfMatches(user.assigned_mf, u)),
+          records: (full.manpower.records || []).filter((r: any) => mfMatches(user.assigned_mf, r.unit)),
+          employees: (full.manpower.employees || []).filter((e: any) => mfMatches(user.assigned_mf, e.unit)),
+        }
+      : full.manpower;
+    return {
+      meta: { ...full.meta, minifactories: [user.assigned_mf] },
+      products: scopedProducts,
+      daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
+      daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
+      callouts: full.callouts || [],
+      manpower_actions: full.manpower_actions || {},
+      planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
+      team_leader_actuals: (full.team_leader_actuals || []).filter((a: any) => mfMatches(user.assigned_mf, a.mf)),
+      workflow_audit_log: (full.workflow_audit_log || []).filter((l: any) => mfMatches(user.assigned_mf, l.mf)),
+      rmpm: full.rmpm,
+      crm: full.crm,
+      daily_exec: {
+        ...full.daily_exec,
+        part_daily: (full.daily_exec?.part_daily || []).filter((p: any) => mfMatches(user.assigned_mf, p.mf)),
+        week_parts: (full.daily_exec?.week_parts || []).filter((w: any) => mfMatches(user.assigned_mf, w.mf)),
+        crm_daily_act: (full.daily_exec?.crm_daily_act || []).filter((c: any) => mfMatches(user.assigned_mf, c.mf)),
+      },
+      manpower: scopedMp,
+      missing_price_exceptions: [],
+    };
+  }
+
+  // 6. DATA ADMIN, PLANT HEAD & OPERATION HEAD: Plant-wide executive visibility (V8 hidden for OP Head)
+  return {
+    ...full,
+    missing_price_exceptions: canSeeMissingPrice ? full.missing_price_exceptions : [],
+  };
 }

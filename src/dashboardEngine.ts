@@ -23,18 +23,147 @@ export async function bootDashboardEngine() {
   let WF_4M_ROWS: any[] = [];
   let WF_FILTER_MODE: "MINE" | "ALL" = "MINE";
 
-  const ROLE_ALLOWED_TABS: Record<string, string[]> = {
-    TEAM_LEADER: ["team-leader"],
-    SHIFT_SUPERVISOR: ["workflow", "team-leader", "4m"],
-    PRODUCTION_COORDINATOR: ["workflow", "parts", "4m", "planner", "team-leader", "daily-exec", "exec2", "crm", "missing-price"],
-    MF_MANAGER: ["workflow", "daily-exec", "exec2", "parts", "4m", "rmpm", "crm", "manpower", "missing-price", "planner", "team-leader"],
-    PLANT_HEAD: ["daily-exec", "exec2", "parts", "4m", "rmpm", "crm", "manpower", "missing-price", "planner", "team-leader", "workflow", "users"],
-    OPERATION_HEAD: ["daily-exec", "exec2", "parts", "4m", "rmpm", "crm", "manpower", "missing-price", "planner", "team-leader", "workflow", "users"],
+  type ViewAccessLevel = "W" | "R" | "N";
+  const ROLE_VIEW_ACCESS: Record<string, Record<string, ViewAccessLevel>> = {
+    DATA_ADMIN: {
+      "daily-exec": "W", exec2: "W", parts: "W", "4m": "W", rmpm: "W", crm: "W",
+      manpower: "W", "missing-price": "W", "team-leader": "W",
+      workflow: "W", users: "W", "data-hub": "W",
+    },
+    PRODUCTION_PLANNER: {
+      "daily-exec": "R", exec2: "R", parts: "R", "4m": "R", rmpm: "R", crm: "R",
+      manpower: "R", "missing-price": "N", "team-leader": "R",
+      workflow: "N", users: "N", "data-hub": "W",
+    },
+    PRODUCTION_COORDINATOR: {
+      "daily-exec": "R", exec2: "R", parts: "W", "4m": "W", rmpm: "R", crm: "R",
+      manpower: "W", "missing-price": "N", "team-leader": "W",
+      workflow: "R", users: "N", "data-hub": "R",
+    },
+    MF_MANAGER: {
+      "daily-exec": "R", exec2: "R", parts: "W", "4m": "W", rmpm: "R", crm: "R",
+      manpower: "W", "missing-price": "N", "team-leader": "W",
+      workflow: "R", users: "N", "data-hub": "R",
+    },
+    PLANT_HEAD: {
+      "daily-exec": "W", exec2: "W", parts: "W", "4m": "W", rmpm: "W", crm: "W",
+      manpower: "W", "missing-price": "W", "team-leader": "W",
+      workflow: "W", users: "N", "data-hub": "W",
+    },
+    OPERATION_HEAD: {
+      "daily-exec": "R", exec2: "R", parts: "R", "4m": "R", rmpm: "R", crm: "R",
+      manpower: "R", "missing-price": "N", "team-leader": "N",
+      workflow: "R", users: "N", "data-hub": "N",
+    },
+    SHIFT_SUPERVISOR: {
+      "daily-exec": "R", exec2: "N", parts: "W", "4m": "W", rmpm: "N", crm: "N",
+      manpower: "R", "missing-price": "N", "team-leader": "W",
+      workflow: "R", users: "N", "data-hub": "N",
+    },
+    TEAM_LEADER: {
+      "daily-exec": "N", exec2: "N", parts: "N", "4m": "N", rmpm: "N", crm: "N",
+      manpower: "N", "missing-price": "N", "team-leader": "W",
+      workflow: "N", users: "N", "data-hub": "N",
+    },
   };
+
+  // Action permissions aligned strictly with the active View Matrix (V1-V12 & Data Hub)
+  const ROLE_ACTIONS: Record<string, string[]> = {
+    A1: ["DATA_ADMIN", "PRODUCTION_PLANNER", "PLANT_HEAD"], // Create New Monthly DB
+    A2: ["DATA_ADMIN", "PRODUCTION_PLANNER", "PLANT_HEAD"], // Run CRM Weekly Rollover
+    A3: ["DATA_ADMIN", "PRODUCTION_PLANNER", "PLANT_HEAD"], // Production Plan (now managed inside Data Hub)
+    A4: ["DATA_ADMIN", "PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD", "SHIFT_SUPERVISOR", "TEAM_LEADER"], // Submit Shift Production Entry (V10 = W)
+    A5: ["DATA_ADMIN", "PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD", "SHIFT_SUPERVISOR", "TEAM_LEADER"], // Log / Edit 4M Issues (V4 = W or V10 TL shift log)
+    A6: ["DATA_ADMIN", "PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD"], // Delete 4M Issues
+    A7: ["DATA_ADMIN", "PLANT_HEAD"], // Approve / Escalate / Return in Workflow Hub (V11 = W)
+    A8: ["DATA_ADMIN", "PLANT_HEAD"], // Add / Delete Callout Notes
+    A9: ["DATA_ADMIN", "PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD"], // Save Manpower HR / Supervisor Actions (V7 = W)
+    A10: ["DATA_ADMIN"], // Create / Edit / Deactivate Users (V12 = W)
+  };
+
+  function canDoAction(actionId: string, user: any = CURRENT_USER): boolean {
+    if (!user || !user.role) return false;
+    const allowed = ROLE_ACTIONS[actionId];
+    return Array.isArray(allowed) && allowed.includes(user.role);
+  }
+
+  function canExportExec(user: any = CURRENT_USER): boolean {
+    return Boolean(user && (user.role === "DATA_ADMIN" || user.role === "PLANT_HEAD"));
+  }
+
+  function getYesterdayIso(): string {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function pickDefaultLandingDate(calList: any[], serverDefaultRef?: string): string {
+    const yIso = getYesterdayIso();
+    if (Array.isArray(calList) && calList.length > 0) {
+      const exact = calList.find((c: any) => String(c.date) === yIso);
+      if (exact) return String(exact.date);
+      const prior = calList.filter((c: any) => String(c.date) <= yIso);
+      if (prior.length > 0) return String(prior[prior.length - 1].date);
+      return String(serverDefaultRef || calList[calList.length - 1].date || "");
+    }
+    return String(serverDefaultRef || yIso);
+  }
+
+  function getViewAccess(user: any, tabId: string): ViewAccessLevel {
+    if (!user || !user.role) return "N";
+    const map = ROLE_VIEW_ACCESS[user.role];
+    if (!map) return tabId === "team-leader" ? "W" : "N";
+    return map[tabId] || "N";
+  }
 
   function getAllowedTabsForUser(user: any): string[] {
     if (!user || !user.role) return [];
-    return ROLE_ALLOWED_TABS[user.role] || ["team-leader"];
+    const map = ROLE_VIEW_ACCESS[user.role];
+    if (!map) return ["team-leader"];
+    return Object.keys(map).filter((tabId) => map[tabId] !== "N");
+  }
+
+  function applyViewReadOnlyState(tabId: string) {
+    const pane = document.getElementById(`view-${tabId}`);
+    if (!pane || !CURRENT_USER) return;
+    const access = getViewAccess(CURRENT_USER, tabId);
+    // Coordinator has explicit upload/write right for their own MF attendance inside data-hub
+    const effectiveRO = access === "R" && !(tabId === "data-hub" && CURRENT_USER.role === "PRODUCTION_COORDINATOR");
+    pane.classList.toggle("view-readonly", effectiveRO);
+
+    const oldBanner = pane.querySelector(".ro-banner");
+    if (effectiveRO) {
+      if (!oldBanner) {
+        const b = document.createElement("div");
+        b.className = "ro-banner";
+        b.innerHTML = `<span>READ-ONLY VIEW — ${escHtml(CURRENT_USER.role_label)} can view this screen, but editing, saving, and deleting are disabled.</span>`;
+        pane.insertBefore(b, pane.firstChild);
+      }
+      // Lock editable fields & write buttons while keeping filter/search/export controls usable
+      pane.querySelectorAll("input, select, textarea").forEach((el) => {
+        const inp = el as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+        if (
+          inp.type === "search" ||
+          inp.id === "dh-search-inp" ||
+          inp.id === "dh-date-filter" ||
+          inp.id.startsWith("sel-") ||
+          inp.id.startsWith("inp-search") ||
+          inp.classList.contains("ro-keep-enabled")
+        ) return;
+        if (inp.closest(".panel-toolbar") || inp.closest(".toolbar")) return;
+        inp.disabled = true;
+        inp.setAttribute("data-ro-locked", "1");
+      });
+    } else {
+      if (oldBanner) oldBanner.remove();
+      pane.querySelectorAll("[data-ro-locked='1']").forEach((el) => {
+        (el as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).disabled = false;
+        el.removeAttribute("data-ro-locked");
+      });
+    }
   }
 
   function showAuthOverlay(msg = "", isErr = false) {
@@ -107,6 +236,9 @@ export async function bootDashboardEngine() {
     activeTab: "daily-exec",
     rmpmSubtab: "crit",
     selectedDate: "",
+    dateRangeStart: "",
+    dateRangeEnd: "",
+    dateRangePreset: "MTD",
     mf: "ALL",
     line: "ALL",
     targetSrc: "SHEET",
@@ -117,6 +249,7 @@ export async function bootDashboardEngine() {
     kpiHidden: true,
     partFilter: "DAY_ACT",
     partTopN: "ALL",
+    m4StatusFilter: "OPEN",
     redHighlighter: false,
     rmpmWeek: "ALL",
     deuUnit: "VAL",
@@ -244,38 +377,69 @@ export async function bootDashboardEngine() {
     return "INR";
   }
 
-  function computeNiceAxis(rawMax: number, numIntervals = 5) {
-    if (!rawMax || rawMax <= 0) {
-      return { axisMax: 25, step: 5 };
+  function computeNiceAxis(rawMax: number, numIntervals = 4, tight = false) {
+    if (!Number.isFinite(rawMax) || rawMax <= 0) {
+      return { axisMax: numIntervals, step: 1, intervals: numIntervals };
     }
-    const rawStep = rawMax / numIntervals;
-    if (rawStep <= 5) {
-      return { axisMax: 5 * numIntervals, step: 5 };
-    }
+    const rawStep = rawMax / Math.max(1, numIntervals);
     const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
-    const norm = rawStep / mag;
-    let niceNorm: number;
-    if (norm <= 1.0) niceNorm = 1.0;
-    else if (norm <= 1.5) niceNorm = 1.5;
-    else if (norm <= 2.0) niceNorm = 2.0;
-    else if (norm <= 2.5) niceNorm = 2.5;
-    else if (norm <= 3.0) niceNorm = 3.0;
-    else if (norm <= 4.0) niceNorm = 4.0;
-    else if (norm <= 5.0) niceNorm = 5.0;
-    else if (norm <= 6.0) niceNorm = 6.0;
-    else if (norm <= 7.5) niceNorm = 7.5;
-    else if (norm <= 8.0) niceNorm = 8.0;
-    else niceNorm = 10.0;
 
-    let step = Math.ceil(niceNorm * mag);
-    if (step % 5 !== 0) {
-      step = Math.ceil(step / 5) * 5;
+    if (!tight) {
+      const norm = rawStep / mag;
+      let niceNorm: number;
+      if (norm <= 1.0) niceNorm = 1.0;
+      else if (norm <= 2.0) niceNorm = 2.0;
+      else if (norm <= 2.5 && mag >= 10) niceNorm = 2.5;
+      else if (norm <= 2.5 && rawMax < 5) niceNorm = 2.5;
+      else if (norm <= 5.0) niceNorm = 5.0;
+      else niceNorm = 10.0;
+      let step = niceNorm * mag;
+      // Avoid tiny ugly float artifacts like 0.30000000000000004
+      step = Number(step.toPrecision(10));
+      if (rawMax >= 5 && step < 1) step = 1;
+      return { axisMax: Number((step * numIntervals).toPrecision(10)), step, intervals: numIntervals };
     }
-    return { axisMax: step * numIntervals, step };
+
+    // Tight dynamic mode: pick the clean round step that gives the smallest axisMax
+    // while keeping between 3 and 6 grid intervals (2..6 for very small numbers).
+    const mults = [0.5, 1, 2, 2.5, 5, 10];
+    let best: { axisMax: number; step: number; intervals: number; score: number } | null = null;
+    for (const m of mults) {
+      const step = Number((m * mag).toPrecision(10));
+      if (step <= 0) continue;
+      // Prefer whole-number ticks once data max is at least 2
+      if (rawMax >= 2 && Math.abs(step - Math.round(step)) > 1e-9) continue;
+      const intervals = Math.ceil(rawMax / step - 1e-9);
+      if (intervals < 3 || intervals > 6) continue;
+      const axisMax = Number((step * intervals).toPrecision(10));
+      // Minimize wasted headroom; lightly prefer 4-5 clean intervals on ties
+      const tiePenalty = Math.abs(intervals - 4.5) * 0.01 * rawMax;
+      const score = (axisMax - rawMax) + tiePenalty;
+      if (!best || score < best.score) {
+        best = { axisMax, step, intervals, score };
+      }
+    }
+    if (best) {
+      return { axisMax: best.axisMax, step: best.step, intervals: best.intervals };
+    }
+    const fallbackStep = Number((Math.ceil((rawStep / mag) / 1) * mag).toPrecision(10)) || 1;
+    const fallbackIntervals = Math.max(1, Math.ceil(rawMax / fallbackStep - 1e-9));
+    return {
+      axisMax: Number((fallbackStep * fallbackIntervals).toPrecision(10)),
+      step: fallbackStep,
+      intervals: fallbackIntervals,
+    };
   }
 
-  function fmtAxisTick(val: number): string {
-    return Math.round(val).toLocaleString("en-IN");
+  function fmtAxisTick(val: number, step?: number): string {
+    const clean = Math.abs(val) < 1e-9 ? 0 : val;
+    const needsDec = (step !== undefined && step < 1) || Math.abs(clean - Math.round(clean)) > 1e-6;
+    if (!needsDec) return Math.round(clean).toLocaleString("en-IN");
+    const decimals = step !== undefined && step < 0.1 ? 2 : 1;
+    return Number(clean.toFixed(decimals)).toLocaleString("en-IN", {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: decimals,
+    });
   }
 
   function escHtml(str: any): string {
@@ -341,7 +505,10 @@ export async function bootDashboardEngine() {
       return Number(ev.plan_q || 0);
     };
 
+    const activeRange = getActiveDateBounds();
+    const isCustomRange = STATE.dateRangePreset === "CUSTOM" || STATE.dateRangePreset === "L7D" || STATE.dateRangePreset === "L14D";
     (DATA.daily_events || []).forEach((ev: any) => {
+      if (isCustomRange && activeRange.start && ev.date < activeRange.start) return;
       if (selDate && ev.date > selDate) return;
       const pVal = getEvPlan(ev);
       cummSchedPlanByPart[ev.part] = (cummSchedPlanByPart[ev.part] || 0) + pVal;
@@ -354,12 +521,17 @@ export async function bootDashboardEngine() {
     });
 
     const parts = (DATA.products || []).map((p: any) => {
-      const partDevs = DEV_LIST.filter(d => d.Key === p.key);
-      const uPrice = p.unit_price;
-      const isMach = isMachiningMF(p.mf);
+      const safeMf = String(p.mf || "");
+      const safePart = String(p.part || "");
+      const safeName = String(p.name || "");
+      const safeKey = String(p.key || `PART::${safeMf}::${safePart}`);
+      const partDevs = DEV_LIST.filter(d => d.Key === safeKey);
+      const uPrice = Number(p.unit_price || 0);
+      const totMonthPlanQ = Number(p.tot_month_plan_q || 0);
+      const isMach = isMachiningMF(safeMf);
 
-      const prorataQ = p.tot_month_plan_q * prorataFactor;
-      const dailyProrataQ = isSelWorking ? (p.tot_month_plan_q / totWorkDays) : 0;
+      const prorataQ = totMonthPlanQ * prorataFactor;
+      const dailyProrataQ = isSelWorking ? (totMonthPlanQ / totWorkDays) : 0;
 
       const dayPlanQ = isMach ? dailyProrataQ : (daySchedPlanByPart[p.part] || 0);
       const cummPlanQ = isMach ? prorataQ : (cummSchedPlanByPart[p.part] || 0);
@@ -386,12 +558,18 @@ export async function bootDashboardEngine() {
 
       const curRateQ = cummActQ / elapsedWorkDays;
       const curRateV = curRateQ * uPrice;
-      const pendingQ = Math.max(0, p.tot_month_plan_q - cummActQ);
+      const pendingQ = Math.max(0, totMonthPlanQ - cummActQ);
       const askRateQ = remainingWorkDays > 0 ? (pendingQ / remainingWorkDays) : pendingQ;
       const askRateV = askRateQ * uPrice;
 
       return {
         ...p,
+        key: safeKey,
+        mf: safeMf,
+        part: safePart,
+        name: safeName,
+        unit_price: uPrice,
+        tot_month_plan_q: totMonthPlanQ,
         is_machining: isMach,
         day_plan_q: dayPlanQ,
         day_plan_v: dayPlanV,
@@ -428,6 +606,7 @@ export async function bootDashboardEngine() {
   }
 
   function downloadMDSnapshotImage() {
+    if (!canExportExec()) return;
     const snap = computeMetricsForSelectedDate();
     const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
     const svgEl = document.querySelector("#chart-prod-combo svg") as SVGElement | null;
@@ -808,6 +987,106 @@ export async function bootDashboardEngine() {
     }
     if (selMf) selMf.value = STATE.mf;
     if (selLn) selLn.value = STATE.line;
+
+    // Sync Report Date, Date Range, Plan Mode, Target Src & Scale in Popout Filter Bar
+    const selPopDate = document.getElementById("sel-pop-date") as HTMLSelectElement | null;
+    const cal: any[] = DATA?.meta?.calendar || [];
+    if (selPopDate) {
+      selPopDate.innerHTML = cal.map((c: any) => `<option value="${escHtml(c.date)}">${escHtml(c.display)} (${c.is_working ? "Working" : "Off"})</option>`).join("");
+      if (STATE.selectedDate) selPopDate.value = STATE.selectedDate;
+    }
+    const minIso = cal.length ? String(cal[0].date) : "";
+    const maxIso = cal.length ? String(cal[cal.length - 1].date) : "";
+    const pStart = document.getElementById("inp-pop-start") as HTMLInputElement | null;
+    const pEnd = document.getElementById("inp-pop-end") as HTMLInputElement | null;
+    if (pStart) {
+      if (minIso) pStart.min = minIso;
+      if (maxIso) pStart.max = maxIso;
+      pStart.value = STATE.dateRangeStart || minIso;
+    }
+    if (pEnd) {
+      if (minIso) pEnd.min = minIso;
+      if (maxIso) pEnd.max = maxIso;
+      pEnd.value = STATE.dateRangeEnd || STATE.selectedDate || maxIso;
+    }
+    const pMode = document.getElementById("sel-pop-plan-mode") as HTMLSelectElement | null;
+    const pSrc = document.getElementById("sel-pop-target-src") as HTMLSelectElement | null;
+    const pScale = document.getElementById("sel-pop-scale") as HTMLSelectElement | null;
+    if (pMode) pMode.value = STATE.planMode;
+    if (pSrc) pSrc.value = STATE.targetSrc;
+    if (pScale) pScale.value = STATE.scale;
+    const presetMap: Record<string, string> = {
+      MTD: "btn-pop-rng-mtd",
+      L7D: "btn-pop-rng-l7d",
+      L14D: "btn-pop-rng-l14d",
+      ALL: "btn-pop-rng-all",
+    };
+    Object.entries(presetMap).forEach(([k, id]) => {
+      document.getElementById(id)?.classList.toggle("active", STATE.dateRangePreset === k);
+    });
+  }
+
+  function refreshActivePopoutView() {
+    const ctx = STATE.popoutCtx;
+    if (!ctx) return;
+    syncPopoutScopeDropdowns();
+    if (ctx.type === "DATE_MAT") openDateMaterialPopout(STATE.selectedDate || ctx.dateStr);
+    else if (ctx.type === "MF") openMFProductPopout(ctx.mfCode, ctx.titleLabel);
+    else if (ctx.type === "L7D") openL7DPopout();
+    else if (ctx.type === "TABLE") openTablePopout(ctx.tableId, ctx.title);
+    else if (ctx.type === "CHART") openChartPopout(ctx.chartId, ctx.title);
+  }
+
+  function onPopoutDateChange(newDate: string) {
+    if (!newDate) return;
+    STATE.selectedDate = newDate;
+    STATE.dateRangeEnd = newDate;
+    if (STATE.dateRangeStart && STATE.dateRangeStart > newDate) STATE.dateRangeStart = newDate;
+    if (STATE.dateRangePreset !== "CUSTOM") STATE.dateRangePreset = "MTD";
+    const topDt = document.getElementById("sel-top-date") as HTMLSelectElement | null;
+    if (topDt) topDt.value = newDate;
+    syncDateRangeControls();
+    renderAll();
+    refreshActivePopoutView();
+  }
+
+  function onPopoutRangeChange() {
+    const pStart = document.getElementById("inp-pop-start") as HTMLInputElement | null;
+    const pEnd = document.getElementById("inp-pop-end") as HTMLInputElement | null;
+    const tStart = document.getElementById("inp-range-start") as HTMLInputElement | null;
+    const tEnd = document.getElementById("inp-range-end") as HTMLInputElement | null;
+    if (tStart && pStart) tStart.value = pStart.value;
+    if (tEnd && pEnd) tEnd.value = pEnd.value;
+    onDateRangeChange();
+    refreshActivePopoutView();
+  }
+
+  function onPopoutPreset(preset: string) {
+    setDateRangePreset(preset);
+    refreshActivePopoutView();
+  }
+
+  function onPopoutGlobalFilterChange() {
+    const pMode = document.getElementById("sel-pop-plan-mode") as HTMLSelectElement | null;
+    const pSrc = document.getElementById("sel-pop-target-src") as HTMLSelectElement | null;
+    const pScale = document.getElementById("sel-pop-scale") as HTMLSelectElement | null;
+    if (pMode) {
+      STATE.planMode = pMode.value;
+      const topM = document.getElementById("sel-plan-mode") as HTMLSelectElement | null;
+      if (topM) topM.value = pMode.value;
+    }
+    if (pSrc) {
+      STATE.targetSrc = pSrc.value;
+      const topS = document.getElementById("sel-target-src") as HTMLSelectElement | null;
+      if (topS) topS.value = pSrc.value;
+    }
+    if (pScale) {
+      STATE.scale = pScale.value;
+      const topSc = document.getElementById("sel-scale") as HTMLSelectElement | null;
+      if (topSc) topSc.value = pScale.value;
+    }
+    renderAll();
+    refreshActivePopoutView();
   }
 
   function onPopoutScopeFilterChange() {
@@ -824,12 +1103,16 @@ export async function bootDashboardEngine() {
       if (topLn) topLn.value = STATE.line;
     }
     renderAll();
-    const ctx = STATE.popoutCtx;
-    if (!ctx) return;
-    if (ctx.type === "DATE_MAT") openDateMaterialPopout(ctx.dateStr);
-    else if (ctx.type === "MF") openMFProductPopout(ctx.mfCode, ctx.titleLabel);
-    else if (ctx.type === "L7D") openL7DPopout();
-    else if (ctx.type === "TABLE") openTablePopout(ctx.tableId, ctx.title);
+    refreshActivePopoutView();
+  }
+
+  function togglePopoutModeButtons(isChart: boolean) {
+    const csvBtn = document.getElementById("btn-popout-csv");
+    const pngBtn = document.getElementById("btn-popout-png");
+    const searchEl = document.getElementById("inp-popout-search");
+    if (csvBtn) csvBtn.style.display = isChart ? "none" : "";
+    if (searchEl) searchEl.style.display = isChart ? "none" : "";
+    if (pngBtn) pngBtn.style.display = isChart && canExportExec() ? "" : "none";
   }
 
   function openTablePopout(tableId: string, title: string) {
@@ -840,6 +1123,7 @@ export async function bootDashboardEngine() {
     else STATE.popoutUnit = STATE.deuUnit;
     syncPopoutUnitButtons();
     syncPopoutScopeDropdowns();
+    togglePopoutModeButtons(false);
 
     STATE.popoutCtx = { type: "TABLE", tableId, title };
     const titleEl = document.getElementById("popout-win-title");
@@ -860,6 +1144,74 @@ export async function bootDashboardEngine() {
     document.getElementById("modal-popout")?.classList.add("open");
   }
 
+  function openChartPopout(chartId: string, title: string) {
+    const srcChart = document.getElementById(chartId);
+    if (!srcChart) return;
+    syncPopoutUnitButtons();
+    syncPopoutScopeDropdowns();
+    togglePopoutModeButtons(true);
+
+    STATE.popoutCtx = { type: "CHART", chartId, title };
+    const titleEl = document.getElementById("popout-win-title");
+    if (titleEl) titleEl.textContent = `${title} — As of ${CAL_MAP[STATE.selectedDate]?.display || STATE.selectedDate}`;
+
+    const body = document.getElementById("popout-win-body");
+    if (body) {
+      body.innerHTML = "";
+      const stage = document.createElement("div");
+      stage.className = "popout-chart-stage";
+      const inner = document.createElement("div");
+      inner.className = "popout-chart-stage-inner";
+      const cloned = srcChart.cloneNode(true) as HTMLElement;
+      cloned.id = `${chartId}-pop-clone`;
+      cloned.style.height = "auto";
+      cloned.style.minHeight = "420px";
+      cloned.style.width = "100%";
+      inner.appendChild(cloned);
+      stage.appendChild(inner);
+      body.appendChild(stage);
+    }
+    document.getElementById("modal-popout")?.classList.add("open");
+  }
+
+  function exportPopoutChartPng() {
+    if (!canExportExec()) return;
+    const svgEl = document.querySelector("#popout-win-body svg") as SVGElement | null;
+    if (!svgEl) return;
+    const vb = svgEl.getAttribute("viewBox");
+    let w = 1600;
+    let h = 760;
+    if (vb) {
+      const parts = vb.split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        w = 1800;
+        h = Math.max(480, Math.round((parts[3] / parts[2]) * w));
+      }
+    }
+    const serialized = new XMLSerializer().serializeToString(svgEl);
+    const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const a = document.createElement("a");
+        const titleTxt = (STATE.popoutCtx?.title || "Chart").replace(/[^a-zA-Z0-9_-]+/g, "_");
+        a.href = canvas.toDataURL("image/png");
+        a.download = `${titleTxt}_${STATE.selectedDate || "export"}.png`;
+        a.click();
+      }
+      URL.revokeObjectURL(url);
+    };
+    img.src = url;
+  }
+
   function closeTablePopout() {
     document.getElementById("modal-popout")?.classList.remove("open");
     STATE.popoutCtx = null;
@@ -875,6 +1227,7 @@ export async function bootDashboardEngine() {
     STATE.popoutCtx = { type: "DATE_MAT", dateStr: targetDate };
     syncPopoutUnitButtons();
     syncPopoutScopeDropdowns();
+    togglePopoutModeButtons(false);
 
     const isVal = STATE.popoutUnit === "VAL";
     const dispDate = CAL_MAP[targetDate]?.display || targetDate;
@@ -986,6 +1339,7 @@ export async function bootDashboardEngine() {
     STATE.popoutCtx = { type: "MF", mfCode: mfShortCode, titleLabel };
     syncPopoutUnitButtons();
     syncPopoutScopeDropdowns();
+    togglePopoutModeButtons(false);
 
     const snap = computeMetricsForSelectedDate();
     const isMach = mfShortCode === "M/C";
@@ -1269,7 +1623,10 @@ export async function bootDashboardEngine() {
         selDate.appendChild(opt);
       });
       if (!STATE.selectedDate || !CAL_MAP[STATE.selectedDate]) {
-        STATE.selectedDate = m.default_ref_date || (calList.length ? calList[calList.length - 1].date : "");
+        STATE.selectedDate = pickDefaultLandingDate(calList, m.default_ref_date);
+        STATE.dateRangeEnd = STATE.selectedDate;
+        STATE.dateRangeStart = calList.length ? String(calList[0].date) : "";
+        STATE.dateRangePreset = "MTD";
       }
       if (STATE.selectedDate) {
         selDate.value = STATE.selectedDate;
@@ -1408,8 +1765,224 @@ export async function bootDashboardEngine() {
     }
   }
 
+  function getLocalTodayIso(): string {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function parseFlexibleDateIso(val: any): string {
+    const s = String(val || "").trim();
+    if (!s || s === "--") return "";
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+    const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+    const dt = new Date(s);
+    if (!isNaN(dt.getTime())) {
+      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    }
+    return "";
+  }
+
+  function get4MTargetDueInfo(dev: any): { status: "CLOSED" | "NONE" | "OVERDUE" | "DUE_TODAY" | "DUE_SOON" | "ON_TRACK"; days: number; label: string; iso: string } {
+    const st = String(dev?.["Status"] || "Open").trim().toLowerCase();
+    const iso = parseFlexibleDateIso(dev?.["Target Date"]);
+    if (st === "closed") return { status: "CLOSED", days: 0, label: "", iso };
+    if (!iso) return { status: "NONE", days: 0, label: "", iso: "" };
+    const todayIso = getLocalTodayIso();
+    const t0 = new Date(`${todayIso}T00:00:00`).getTime();
+    const t1 = new Date(`${iso}T00:00:00`).getTime();
+    const daysDiff = Math.round((t1 - t0) / 86400000);
+    if (daysDiff < 0) return { status: "OVERDUE", days: Math.abs(daysDiff), label: `Overdue ${Math.abs(daysDiff)}d`, iso };
+    if (daysDiff === 0) return { status: "DUE_TODAY", days: 0, label: "Due Today", iso };
+    if (daysDiff <= 2) return { status: "DUE_SOON", days: daysDiff, label: `Due ${daysDiff}d`, iso };
+    return { status: "ON_TRACK", days: daysDiff, label: "", iso };
+  }
+
+  function format4MTargetDateCell(dev: any): string {
+    const raw = String(dev?.["Target Date"] || "").trim() || "--";
+    const info = get4MTargetDueInfo(dev);
+    if (info.status === "OVERDUE") {
+      return `${escHtml(raw)} <span class="m4-due-badge overdue" title="Target date passed ${info.days} day(s) ago">${escHtml(info.label)}</span>`;
+    }
+    if (info.status === "DUE_TODAY") {
+      return `${escHtml(raw)} <span class="m4-due-badge due-today" title="Target date is today">Due Today</span>`;
+    }
+    if (info.status === "DUE_SOON") {
+      return `${escHtml(raw)} <span class="m4-due-badge due-soon" title="Target date approaching">${escHtml(info.label)}</span>`;
+    }
+    return escHtml(raw);
+  }
+
+  function format4MOverdueSubline(dev: any): string {
+    const info = get4MTargetDueInfo(dev);
+    if (info.status === "OVERDUE") {
+      return `<div style="margin-top:2px;"><span class="m4-due-badge overdue" style="margin-left:0;">Target ${escHtml(info.iso)} · ${escHtml(info.label)}</span></div>`;
+    }
+    if (info.status === "DUE_TODAY") {
+      return `<div style="margin-top:2px;"><span class="m4-due-badge due-today" style="margin-left:0;">Target ${escHtml(info.iso)} · Due Today</span></div>`;
+    }
+    return "";
+  }
+
+  function updateOverdue4MNavBadge() {
+    let overdueCnt = 0;
+    let dueTodayCnt = 0;
+    (DEV_LIST || []).forEach((d: any) => {
+      if (STATE.mf !== "ALL" && String(d["Mini Factory"] || "") !== STATE.mf && normalizeMFShortJS(d["Mini Factory"]) !== normalizeMFShortJS(STATE.mf)) return;
+      const info = get4MTargetDueInfo(d);
+      if (info.status === "OVERDUE") overdueCnt++;
+      else if (info.status === "DUE_TODAY") dueTodayCnt++;
+    });
+
+    const navBtn = document.querySelector('.tab-btn[data-tab="4m"]');
+    if (navBtn) {
+      let existing = navBtn.querySelector(".m4-nav-overdue") as HTMLElement | null;
+      if (overdueCnt > 0) {
+        if (!existing) {
+          existing = document.createElement("span");
+          existing.className = "m4-nav-overdue";
+          navBtn.appendChild(existing);
+        }
+        existing.textContent = String(overdueCnt);
+        existing.title = `${overdueCnt} overdue open 4M target date(s)`;
+      } else if (existing) {
+        existing.remove();
+      }
+    }
+
+    const sumEl = document.getElementById("m4-overdue-summary");
+    if (sumEl) {
+      const parts: string[] = [];
+      if (overdueCnt > 0) parts.push(`<span class="m4-due-badge overdue" style="margin-left:0;">${overdueCnt} Overdue</span>`);
+      if (dueTodayCnt > 0) parts.push(`<span class="m4-due-badge due-today" style="margin-left:0;">${dueTodayCnt} Due Today</span>`);
+      sumEl.innerHTML = parts.join(" ");
+    }
+  }
+
+  function getActiveDateBounds(): { start: string; end: string } {
+    const cal: any[] = DATA?.meta?.calendar || [];
+    const firstIso = cal.length ? String(cal[0].date) : "";
+    const lastIso = cal.length ? String(cal[cal.length - 1].date) : "";
+    const endIso = STATE.dateRangeEnd || STATE.selectedDate || lastIso;
+    const startIso = STATE.dateRangeStart || firstIso;
+    return { start: startIso, end: endIso };
+  }
+
+  function syncDateRangeControls() {
+    const cal: any[] = DATA?.meta?.calendar || [];
+    const minIso = cal.length ? String(cal[0].date) : "";
+    const maxIso = cal.length ? String(cal[cal.length - 1].date) : "";
+    const startEl = document.getElementById("inp-range-start") as HTMLInputElement | null;
+    const endEl = document.getElementById("inp-range-end") as HTMLInputElement | null;
+    if (startEl) {
+      if (minIso) startEl.min = minIso;
+      if (maxIso) startEl.max = maxIso;
+      startEl.value = STATE.dateRangeStart || minIso;
+    }
+    if (endEl) {
+      if (minIso) endEl.min = minIso;
+      if (maxIso) endEl.max = maxIso;
+      endEl.value = STATE.dateRangeEnd || STATE.selectedDate || maxIso;
+    }
+    const presetMap: Record<string, string> = {
+      MTD: "btn-rng-mtd",
+      L7D: "btn-rng-l7d",
+      L14D: "btn-rng-l14d",
+      ALL: "btn-rng-all",
+    };
+    Object.entries(presetMap).forEach(([key, id]) => {
+      document.getElementById(id)?.classList.toggle("active", STATE.dateRangePreset === key);
+    });
+    const badge = document.getElementById("date-range-badge");
+    if (badge) {
+      const s = (STATE.dateRangeStart || minIso || "").slice(5);
+      const e = (STATE.dateRangeEnd || STATE.selectedDate || maxIso || "").slice(5);
+      const isCustom = STATE.dateRangePreset === "CUSTOM";
+      badge.classList.toggle("custom-active", isCustom);
+      if (s && e) {
+        badge.textContent = isCustom ? `${s} → ${e}` : `${STATE.dateRangePreset} · ${s}→${e}`;
+      } else {
+        badge.textContent = STATE.dateRangePreset || "MTD";
+      }
+    }
+  }
+
+  function onDateRangeChange() {
+    const startEl = document.getElementById("inp-range-start") as HTMLInputElement | null;
+    const endEl = document.getElementById("inp-range-end") as HTMLInputElement | null;
+    let s = (startEl?.value || "").trim();
+    let e = (endEl?.value || "").trim();
+    if (s && e && s > e) {
+      const tmp = s;
+      s = e;
+      e = tmp;
+    }
+    STATE.dateRangeStart = s;
+    STATE.dateRangeEnd = e;
+    STATE.dateRangePreset = "CUSTOM";
+    if (e) {
+      STATE.selectedDate = e;
+      const selDt = document.getElementById("sel-top-date") as HTMLSelectElement | null;
+      if (selDt) selDt.value = e;
+    }
+    syncDateRangeControls();
+    renderAll();
+  }
+
+  function setDateRangePreset(preset: string) {
+    const cal: any[] = DATA?.meta?.calendar || [];
+    if (!cal.length) return;
+    const firstIso = String(cal[0].date);
+    const lastIso = String(cal[cal.length - 1].date);
+    const defRef = pickDefaultLandingDate(cal, DATA?.meta?.default_ref_date || STATE.selectedDate || lastIso);
+    const p = String(preset || "MTD").toUpperCase();
+    STATE.dateRangePreset = p;
+    if (p === "MTD") {
+      STATE.dateRangeStart = firstIso;
+      STATE.dateRangeEnd = defRef;
+      STATE.selectedDate = defRef;
+      STATE.deuPeriodMode = "MTD";
+    } else if (p === "L7D") {
+      const eligible = cal.filter((c: any) => c.date <= (STATE.selectedDate || defRef));
+      const win = eligible.slice(-7);
+      STATE.dateRangeStart = win.length ? String(win[0].date) : firstIso;
+      STATE.dateRangeEnd = win.length ? String(win[win.length - 1].date) : defRef;
+      STATE.selectedDate = STATE.dateRangeEnd;
+      STATE.deuPeriodMode = "L7D";
+    } else if (p === "L14D") {
+      const eligible = cal.filter((c: any) => c.date <= (STATE.selectedDate || defRef));
+      const win = eligible.slice(-14);
+      STATE.dateRangeStart = win.length ? String(win[0].date) : firstIso;
+      STATE.dateRangeEnd = win.length ? String(win[win.length - 1].date) : defRef;
+      STATE.selectedDate = STATE.dateRangeEnd;
+      STATE.deuPeriodMode = "MTD";
+    } else {
+      STATE.dateRangeStart = firstIso;
+      STATE.dateRangeEnd = lastIso;
+      STATE.selectedDate = lastIso;
+      STATE.deuPeriodMode = "MTD";
+    }
+    const selDt = document.getElementById("sel-top-date") as HTMLSelectElement | null;
+    if (selDt) selDt.value = STATE.selectedDate;
+    document.getElementById("btn-deu-win-mtd")?.classList.toggle("active", STATE.deuPeriodMode === "MTD");
+    document.getElementById("btn-deu-win-l7d")?.classList.toggle("active", STATE.deuPeriodMode === "L7D");
+    syncDateRangeControls();
+    renderAll();
+  }
+
   function onTopDateChange(newDate: string) {
     STATE.selectedDate = newDate;
+    STATE.dateRangeEnd = newDate;
+    if (STATE.dateRangeStart && STATE.dateRangeStart > newDate) {
+      STATE.dateRangeStart = newDate;
+    }
+    if (STATE.dateRangePreset !== "CUSTOM") {
+      STATE.dateRangePreset = "MTD";
+    }
+    syncDateRangeControls();
     renderAll();
   }
 
@@ -1429,18 +2002,48 @@ export async function bootDashboardEngine() {
     if (targetBtn) targetBtn.classList.add("active");
     const subBar = document.getElementById("rmpm-inline-subtabs");
     if (subBar) subBar.classList.toggle("visible", tabId === "rmpm");
+    const titleEl = document.getElementById("active-view-title");
+    if (titleEl && targetBtn) {
+      titleEl.textContent = (targetBtn.textContent || "").replace(/^\d+\.\s*/, "").trim() || "Executive Production MIS";
+    }
+    closeMobileSidebar();
     setTimeout(() => {
-      if (CURRENT_USER?.role !== "TEAM_LEADER") {
+      if (getViewAccess(CURRENT_USER, "daily-exec") !== "N") {
         drawProductionComboChart();
         draw4MSplitChart();
         renderDailyExecutiveUpdate();
+      }
+      if (getViewAccess(CURRENT_USER, "manpower") !== "N") {
         renderManpowerTab();
       }
       if (tabId === "planner") renderPlannerTab();
       if (tabId === "team-leader") renderTeamLeaderTab();
       if (tabId === "workflow") renderWorkflowTab();
       if (tabId === "users") loadUsersDirectory();
+      if (tabId === "data-hub") loadDataHubCatalog(true);
+      setTimeout(() => applyViewReadOnlyState(tabId), 20);
     }, 30);
+  }
+
+  function toggleSidebar() {
+    const shell = document.getElementById("app-shell");
+    if (!shell) return;
+    if (window.innerWidth <= 960) {
+      shell.classList.toggle("sidebar-mobile-open");
+    } else {
+      shell.classList.toggle("sidebar-collapsed");
+    }
+    setTimeout(() => {
+      if (CURRENT_USER?.role !== "TEAM_LEADER") {
+        drawProductionComboChart();
+        renderDailyExecutiveUpdate();
+        renderManpowerTab();
+      }
+    }, 200);
+  }
+
+  function closeMobileSidebar() {
+    document.getElementById("app-shell")?.classList.remove("sidebar-mobile-open");
   }
 
   function onFilterChange() {
@@ -1525,10 +2128,15 @@ export async function bootDashboardEngine() {
     STATE.graphSeries = "BOTH";
     STATE.rmpmWeek = "ALL";
     setGraphSeries("BOTH");
-    if (DATA?.meta?.default_ref_date) {
-      STATE.selectedDate = DATA.meta.default_ref_date;
+    const cal: any[] = DATA?.meta?.calendar || [];
+    if (cal.length || DATA?.meta?.default_ref_date) {
+      STATE.selectedDate = pickDefaultLandingDate(cal, DATA?.meta?.default_ref_date);
+      STATE.dateRangeStart = cal.length ? String(cal[0].date) : "";
+      STATE.dateRangeEnd = STATE.selectedDate;
+      STATE.dateRangePreset = "MTD";
       const selDt = document.getElementById("sel-top-date") as HTMLSelectElement | null;
       if (selDt) selDt.value = STATE.selectedDate;
+      syncDateRangeControls();
     }
     renderAll();
   }
@@ -1541,6 +2149,7 @@ export async function bootDashboardEngine() {
         hdrSub.textContent = `Team Leader Shift Entry Portal • ${CURRENT_USER.assigned_mf} — Shift ${CURRENT_USER.assigned_shift} • Period: ${DATA?.meta?.period_label || formatYMDisplay(STATE.periodYm)}`;
       }
       renderTeamLeaderTab();
+      updateOverdue4MNavBadge();
       return;
     }
 
@@ -1567,6 +2176,8 @@ export async function bootDashboardEngine() {
     renderPlannerTab();
     renderTeamLeaderTab();
     renderWorkflowTab();
+    updateOverdue4MNavBadge();
+    syncDateRangeControls();
   }
 
   function toggleCalloutDrawer() {
@@ -1577,6 +2188,7 @@ export async function bootDashboardEngine() {
   }
 
   async function addDashboardCallout() {
+    if (!canDoAction("A8")) return;
     const sec = (document.getElementById("co-section") as HTMLSelectElement | null)?.value || "General";
     const txtEl = document.getElementById("co-text") as HTMLTextAreaElement | null;
     const txt = (txtEl?.value || "").trim();
@@ -1663,6 +2275,7 @@ export async function bootDashboardEngine() {
   }
 
   function downloadActiveSnapshot() {
+    if (!canExportExec()) return;
     if (STATE.activeTab === "daily-exec") {
       downloadDailyExecSnapshotImage();
     } else {
@@ -1734,12 +2347,13 @@ export async function bootDashboardEngine() {
     const plotW = Math.max(80, w - padL - padR);
     const plotH = Math.max(45, h - padT - padB);
 
-    const maxVal = Math.max(1, ...series.map(x => Math.max(x.cPlan, x.cAct))) * 1.18;
-    const minVal = Math.min(0, ...series.map(x => x.delta)) * 1.18;
-    const nice = computeNiceAxis(maxVal - minVal, 4);
-    const yTop = minVal < 0 ? nice.axisMax + minVal : nice.axisMax;
-    const yBot = minVal < 0 ? minVal : 0;
-    const span = Math.max(1, yTop - yBot);
+    const maxVal = Math.max(0.01, ...series.map(x => Math.max(x.cPlan, x.cAct))) * 1.12;
+    const minVal = Math.min(0, ...series.map(x => x.delta)) * 1.12;
+    const nice = computeNiceAxis(maxVal - minVal, 4, true);
+    const yBot = minVal < 0 ? Math.floor(minVal / nice.step) * nice.step : 0;
+    const yTop = Math.ceil(maxVal / nice.step) * nice.step;
+    const nTicks = Math.max(1, Math.round((yTop - yBot) / nice.step));
+    const span = Math.max(nice.step, yTop - yBot);
     const toY = (v: number) => padT + plotH - ((v - yBot) / span) * plotH;
     const stepX = plotW / series.length;
 
@@ -1753,11 +2367,11 @@ export async function bootDashboardEngine() {
       <text x="${padL + 224}" y="13" fill="var(--text-main)" font-size="${fLegend}" font-weight="800">Delta (Act - Plan)</text>
     `;
 
-    for (let i = 0; i <= 4; i++) {
-      const tv = yBot + (span * i / 4);
+    for (let i = 0; i <= nTicks; i++) {
+      const tv = yBot + nice.step * i;
       const yy = toY(tv);
       svg += `<line x1="${padL}" y1="${yy}" x2="${w - padR}" y2="${yy}" stroke="var(--border)" stroke-dasharray="2,2"/>`;
-      svg += `<text x="${padL - 6}" y="${yy + 3}" text-anchor="end" fill="var(--text-main)" font-size="${fAxis}" font-weight="700">${fmtAxisTick(tv)}</text>`;
+      svg += `<text x="${padL - 6}" y="${yy + 3}" text-anchor="end" fill="var(--text-main)" font-size="${fAxis}" font-weight="700">${fmtAxisTick(tv, nice.step)}</text>`;
     }
 
     const ptsP = series.map((s, i) => `${padL + i * stepX + stepX / 2},${toY(s.cPlan)}`).join(" ");
@@ -1830,9 +2444,11 @@ export async function bootDashboardEngine() {
     const plotW = Math.max(80, w - padL - padR);
     const plotH = Math.max(45, h - padT - padB);
 
-    const rawMax = Math.max(1, ...planArr, ...actArr) * 1.22;
-    const nice = computeNiceAxis(rawMax, 4);
+    const dataMax = Math.max(0, ...planArr, ...actArr);
+    const rawMax = dataMax > 0 ? dataMax * 1.12 : 4;
+    const nice = computeNiceAxis(rawMax, 4, true);
     const maxV = nice.axisMax;
+    const nTicks = nice.intervals;
 
     const grpW = plotW / categories.length;
     const barW = Math.min(22, Math.max(5, (grpW * 0.74) / 2));
@@ -1845,11 +2461,11 @@ export async function bootDashboardEngine() {
       <text x="${padL + fLegend + 82 + fLegend}" y="${4 + fLegend - 1}" fill="var(--text-main)" font-size="${fLegend}" font-weight="700">Actual (A)</text>
     `;
 
-    for (let i = 0; i <= 4; i++) {
-      const y = padT + plotH - (plotH * i / 4);
-      const tickV = maxV * i / 4;
+    for (let i = 0; i <= nTicks; i++) {
+      const y = padT + plotH - (plotH * i / nTicks);
+      const tickV = nice.step * i;
       svg += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="2,2"/>`;
-      svg += `<text x="${padL - 6}" y="${y + fAxis * 0.35}" text-anchor="end" fill="var(--text-main)" font-size="${fAxis}" font-weight="700">${fmtAxisTick(tickV)}</text>`;
+      svg += `<text x="${padL - 6}" y="${y + fAxis * 0.35}" text-anchor="end" fill="var(--text-main)" font-size="${fAxis}" font-weight="700">${fmtAxisTick(tickV, nice.step)}</text>`;
     }
 
     categories.forEach((cat, i) => {
@@ -1915,9 +2531,11 @@ export async function bootDashboardEngine() {
       return { label: r.label, range: r.range || "", base, roll, plan, act, pva };
     });
 
-    const rawMax = Math.max(1, ...vals.map(v => Math.max(v.plan, v.act))) * 1.18;
-    const nice = computeNiceAxis(rawMax, 4);
+    const wkDataMax = Math.max(0, ...vals.map(v => Math.max(v.plan, v.act)));
+    const rawMax = wkDataMax > 0 ? wkDataMax * 1.12 : 4;
+    const nice = computeNiceAxis(rawMax, 4, true);
     const maxX = nice.axisMax;
+    const nTicks = nice.intervals;
 
     const laneH = plotH / vals.length;
     const barH = Math.min(20, Math.max(10, laneH * 0.34));
@@ -1932,11 +2550,11 @@ export async function bootDashboardEngine() {
       <text x="${padL + fLeg + 194 + fLeg}" y="${4 + fLeg - 1}" fill="#0369a1" font-size="${fLeg}" font-weight="800">Actual</text>
     `;
 
-    for (let i = 0; i <= 4; i++) {
-      const x = padL + (plotW * i / 4);
-      const tickV = maxX * i / 4;
+    for (let i = 0; i <= nTicks; i++) {
+      const x = padL + (plotW * i / nTicks);
+      const tickV = nice.step * i;
       svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--border)" stroke-dasharray="2,2"/>`;
-      svg += `<text x="${x}" y="${padT + plotH + fAx + 3}" text-anchor="middle" fill="var(--text-main)" font-size="${fAx}" font-weight="700">${fmtAxisTick(tickV)}</text>`;
+      svg += `<text x="${x}" y="${padT + plotH + fAx + 3}" text-anchor="middle" fill="var(--text-main)" font-size="${fAx}" font-weight="700">${fmtAxisTick(tickV, nice.step)}</text>`;
     }
 
     vals.forEach((v, idx) => {
@@ -2011,6 +2629,7 @@ export async function bootDashboardEngine() {
     STATE.popoutCtx = { type: "L7D" };
     syncPopoutUnitButtons();
     syncPopoutScopeDropdowns();
+    togglePopoutModeButtons(false);
 
     const selDate = STATE.selectedDate || deu.cutoff_date || "";
     const allDatesSorted: string[] = Array.from(new Set<string>(
@@ -2116,8 +2735,12 @@ export async function bootDashboardEngine() {
     const fmtChartLbl = (v: number) => isVal ? Number(v).toFixed(1) : fmtQty(v);
     const selDate = STATE.selectedDate || deu.cutoff_date || "";
 
+    const activeBounds = getActiveDateBounds();
+    const useCustomRange = STATE.dateRangePreset === "CUSTOM" || STATE.dateRangePreset === "L14D";
     let filteredPartDaily = (deu.part_daily || []).filter((r: any) =>
-      (!selDate || r.date <= selDate) && matchesMFAndLine(r.mf, r.line)
+      (!useCustomRange || !activeBounds.start || r.date >= activeBounds.start) &&
+      (!selDate || r.date <= selDate) &&
+      matchesMFAndLine(r.mf, r.line)
     );
     if (STATE.deuPeriodMode === "L7D") {
       const uniqD: string[] = Array.from(new Set<string>(filteredPartDaily.map((r: any) => String(r.date)))).sort();
@@ -2464,7 +3087,8 @@ export async function bootDashboardEngine() {
       mfSummaryList.forEach((g: any) => {
         const mfDevs = DEV_LIST.filter(d =>
           d["Mini Factory"] === g.mf &&
-          (!d["Product Number"] || d["Product Number"] === "ALL" || d["Level"] === "MF")
+          (!d["Product Number"] || d["Product Number"] === "ALL" || d["Level"] === "MF") &&
+          matches4MStatusFilter(d)
         );
         const mfKey = `MF::${g.mf}::ALL`;
 
@@ -2482,7 +3106,7 @@ export async function bootDashboardEngine() {
             <td class="center">--</td>
             <td class="center">--</td>
             <td class="center">
-              <button class="btn-log" onclick="openNew4MModal('${mfKey}', 'MF', '${g.mf.replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+ Add 4M</button>
+              <button class="btn-log" onclick="openNew4MModal('${String(mfKey ?? "").replace(/'/g, "\\'")}', 'MF', '${String(g.mf ?? "").replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+ Add 4M</button>
             </td>
           `;
           tb4m.appendChild(tr);
@@ -2510,12 +3134,12 @@ export async function bootDashboardEngine() {
               <td class="wrap-cell">${partTag}${escHtml(dev["Issues"] || "--")}</td>
               <td class="wrap-cell">${escHtml(dev["Action Taken"] || "--")}</td>
               <td>${escHtml(dev["Responsible"] || "--")}</td>
-              <td style="white-space:nowrap">${escHtml(dev["Target Date"] || "--")}</td>
+              <td style="white-space:nowrap">${format4MTargetDateCell(dev)}</td>
               <td class="center">${recBadge}</td>
               <td class="center">${escVal}</td>
               <td class="center" style="white-space:nowrap">
                 <button class="btn-edit" onclick="openEdit4MModal('${escHtml(dev.Entry_ID)}')">Edit</button>
-                <button class="btn-log" onclick="openNew4MModal('${mfKey}', 'MF', '${g.mf.replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+4M</button>
+                <button class="btn-log" onclick="openNew4MModal('${String(mfKey ?? "").replace(/'/g, "\\'")}', 'MF', '${String(g.mf ?? "").replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+4M</button>
               </td>
             `;
             tb4m.appendChild(tr);
@@ -2544,7 +3168,7 @@ export async function bootDashboardEngine() {
             <td class="num" style="color:${p.delta_day_v < 0 ? 'var(--red)' : 'var(--green)'};font-weight:800">${p.is_machining ? '--' : ((p.delta_day_v >= 0 ? '+' : '') + fmtVal(p.delta_day_v))}</td>
             <td class="num" style="color:${p.delta_cumm_q < 0 ? 'var(--red)' : 'var(--green)'};font-weight:800">${p.delta_cumm_q >= 0 ? '+' : ''}${fmtQty(p.delta_cumm_q)}</td>
             <td class="wrap-cell">${pDev}</td>
-            <td class="center"><button class="btn-log" onclick="openNew4MModal('${p.key.replace(/'/g, "\\'")}', 'PART', '${p.mf.replace(/'/g, "\\'")}', '${p.part.replace(/'/g, "\\'")}', '${p.name.replace(/'/g, "\\'")}')">+4M</button></td>
+            <td class="center"><button class="btn-log" onclick="openNew4MModal('${String(p.key ?? "").replace(/'/g, "\\'")}', 'PART', '${String(p.mf ?? "").replace(/'/g, "\\'")}', '${String(p.part ?? "").replace(/'/g, "\\'")}', '${String(p.name ?? "").replace(/'/g, "\\'")}')">+4M</button></td>
           </tr>
         `;
       }).join("");
@@ -2552,6 +3176,7 @@ export async function bootDashboardEngine() {
   }
 
   function downloadDailyExecSnapshotImage() {
+    if (!canExportExec()) return;
     const snap = computeMetricsForSelectedDate();
     const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
 
@@ -3369,12 +3994,13 @@ export async function bootDashboardEngine() {
         const plotW = Math.max(80, w - padL - padR);
         const plotH = Math.max(50, h - padT - padB);
 
-        const maxY = Math.max(10, ...cumSeries.map(x => Math.max(x.cumPlan, x.cumAct))) * 1.15;
-        const minY = Math.min(0, ...cumSeries.map(x => x.delta)) * 1.15;
-        const nice = computeNiceAxis(maxY - minY, 4);
-        const yTopVal = minY < 0 ? nice.axisMax + minY : nice.axisMax;
-        const yBotVal = minY < 0 ? minY : 0;
-        const spanY = Math.max(1, yTopVal - yBotVal);
+        const maxY = Math.max(0.01, ...cumSeries.map(x => Math.max(x.cumPlan, x.cumAct))) * 1.12;
+        const minY = Math.min(0, ...cumSeries.map(x => x.delta)) * 1.12;
+        const nice = computeNiceAxis(maxY - minY, 4, true);
+        const yBotVal = minY < 0 ? Math.floor(minY / nice.step) * nice.step : 0;
+        const yTopVal = Math.ceil(maxY / nice.step) * nice.step;
+        const nTicks = Math.max(1, Math.round((yTopVal - yBotVal) / nice.step));
+        const spanY = Math.max(nice.step, yTopVal - yBotVal);
 
         const toY = (v: number) => padT + plotH - ((v - yBotVal) / spanY) * plotH;
         const stepX = plotW / cumSeries.length;
@@ -3386,11 +4012,11 @@ export async function bootDashboardEngine() {
           <line x1="${padL + 205}" y1="9" x2="${padL + 223}" y2="9" stroke="#ea580c" stroke-width="2.2" stroke-dasharray="4,2"/><text x="${padL + 227}" y="13" fill="var(--text-main)" font-size="10" font-weight="700">Delta (Act - Plan)</text>
         `;
 
-        for (let i = 0; i <= 4; i++) {
-          const tv = yBotVal + (spanY * i / 4);
+        for (let i = 0; i <= nTicks; i++) {
+          const tv = yBotVal + nice.step * i;
           const yy = toY(tv);
           svg += `<line x1="${padL}" y1="${yy}" x2="${w - padR}" y2="${yy}" stroke="var(--border)" stroke-dasharray="2,2"/>`;
-          svg += `<text x="${padL - 5}" y="${yy + 3}" text-anchor="end" fill="var(--text-main)" font-size="9.5" font-weight="700">${fmtAxisTick(tv)}</text>`;
+          svg += `<text x="${padL - 5}" y="${yy + 3}" text-anchor="end" fill="var(--text-main)" font-size="9.5" font-weight="700">${fmtAxisTick(tv, nice.step)}</text>`;
         }
 
         const ptsPlan = cumSeries.map((x, i) => `${padL + i * stepX + stepX / 2},${toY(x.cumPlan)}`).join(" ");
@@ -3508,9 +4134,41 @@ export async function bootDashboardEngine() {
     const tf = document.getElementById("tf-crm-rollover");
     if (!th || !tb || !tf) return;
 
+    const autoBar = document.getElementById("crm-auto-status");
+    if (autoBar) {
+      const rm = crm?.rollover_meta;
+      if (rm && rm.decision_note) {
+        const triggerLabel =
+          rm.trigger_source === "AUTO_MB51_UPLOAD"
+            ? "Auto-run on MB51 upload"
+            : rm.trigger_source === "AUTO_MB51_SAVE"
+              ? "Auto-run on MB51 save"
+              : rm.trigger_source === "AUTO_CALENDAR_UPDATE"
+                ? "Auto-run on Calendar update"
+                : rm.trigger_source === "AUTO_CRM_UPLOAD"
+                  ? "Auto-run on CRM upload"
+                  : rm.trigger_source === "AUTO_PLAN_UPDATE"
+                    ? "Auto-run on Plan update"
+                    : rm.trigger_source === "MANUAL"
+                      ? "Manual run"
+                      : "System check";
+        const badgeColor = rm.rolled_over ? "#0f766e" : "#475569";
+        const bgColor = rm.rolled_over ? "#f0fdfa" : "#f8fafc";
+        const bdrColor = rm.rolled_over ? "#99f6e4" : "#cbd5e1";
+        autoBar.style.display = "block";
+        autoBar.style.background = bgColor;
+        autoBar.style.borderColor = bdrColor;
+        autoBar.style.color = badgeColor;
+        const ts = rm.updated_at ? ` • Last updated ${String(rm.updated_at).replace("T", " ").slice(0, 16)}` : "";
+        autoBar.innerHTML = `<span style="font-weight:800;text-transform:uppercase;letter-spacing:.3px;margin-right:6px;">${rm.rolled_over ? "Rollover Active" : "Week 1 Active"}:</span>${escHtml(rm.decision_note)} <span style="opacity:.8;margin-left:6px;">(${escHtml(triggerLabel)}${escHtml(ts)})</span>`;
+      } else {
+        autoBar.style.display = "none";
+      }
+    }
+
     if (!crm || !crm.available || !crm.rows || crm.rows.length === 0) {
       th.innerHTML = "";
-      tb.innerHTML = `<tr><td colspan="12" class="center" style="padding:20px;color:var(--text-muted)">CRM.xlsx not found in Input folder or no CB rows detected.</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="12" class="center" style="padding:20px;color:var(--text-muted)">CRM.xlsx not found in Input folder or no Plan rows detected.</td></tr>`;
       tf.innerHTML = "";
       return;
     }
@@ -3534,7 +4192,7 @@ export async function bootDashboardEngine() {
     weeks.forEach((w: any) => {
       const wNo = w.week_no;
       if (wNo === 1) {
-        hdrHtml += `<th class="num" title="${w.range}">WK01 Plan (CB)</th><th class="num">WK01 Act</th><th class="num">WK01 Delta</th>`;
+        hdrHtml += `<th class="num" title="${w.range}">WK01 Plan</th><th class="num">WK01 Act</th><th class="num">WK01 Delta</th>`;
       } else {
         hdrHtml += `<th class="num" title="${w.range}">WK0${wNo} Base</th><th class="num">WK0${wNo} Carry</th><th class="num" style="color:var(--blue)">WK0${wNo} Adj Plan</th><th class="num">WK0${wNo} Act</th><th class="num">WK0${wNo} Delta</th>`;
       }
@@ -3695,9 +4353,14 @@ export async function bootDashboardEngine() {
       .reduce((acc: number, r: any) => acc + (isVal ? r.tot_month_plan_v : r.tot_month_plan_q), 0);
     const machDailyAvg = machMonthTotal / totWorkDays;
 
-    const cal = DATA.meta.calendar || [];
+    const calAll = DATA.meta.calendar || [];
+    const activeRng = getActiveDateBounds();
+    const useRngFilter = STATE.dateRangePreset === "CUSTOM" || STATE.dateRangePreset === "L7D" || STATE.dateRangePreset === "L14D";
+    const cal = useRngFilter
+      ? calAll.filter((c: any) => (!activeRng.start || c.date >= activeRng.start) && (!activeRng.end || c.date <= activeRng.end))
+      : calAll;
     if (!cal.length) {
-      box.innerHTML = `<div style="padding:20px;color:var(--text-muted)">No calendar data available.</div>`;
+      box.innerHTML = `<div style="padding:20px;color:var(--text-muted)">No calendar data available for the selected date range.</div>`;
       return;
     }
 
@@ -3736,14 +4399,18 @@ export async function bootDashboardEngine() {
 
     const divUnit = !isVal ? 1 : (STATE.scale === "M" ? 1e6 : (STATE.scale === "CR" ? 1e7 : (STATE.scale === "L" ? 1e5 : 1)));
 
-    const rawMaxCumDisp = Math.max(1, ...days.map((d: any) => Math.max(d.cum_plan, d.cum_act || 0) / divUnit)) * 1.1;
-    const rawMaxDailyDisp = Math.max(1, (straightDailyPlan / divUnit) * 1.35, ...days.map((d: any) => (d.day_act / divUnit) * 1.2));
+    const maxCumData = Math.max(0, ...days.map((d: any) => Math.max(d.cum_plan, d.cum_act || 0) / divUnit));
+    const maxDailyData = Math.max(0, straightDailyPlan / divUnit, ...days.map((d: any) => d.day_act / divUnit));
+    const rawMaxCumDisp = maxCumData > 0 ? maxCumData * 1.1 : 5;
+    const rawMaxDailyDisp = maxDailyData > 0 ? maxDailyData * 1.15 : 5;
 
-    const niceCum = computeNiceAxis(rawMaxCumDisp, 5);
-    const niceDaily = computeNiceAxis(rawMaxDailyDisp, 5);
+    const niceCum = computeNiceAxis(rawMaxCumDisp, 5, false);
+    const niceDaily = computeNiceAxis(rawMaxDailyDisp, 5, false);
 
     const leftAxisDispMax = showCumm ? niceCum.axisMax : niceDaily.axisMax;
     const rightAxisDispMax = showDaily ? niceDaily.axisMax : niceCum.axisMax;
+    const leftStep = showCumm ? niceCum.step : niceDaily.step;
+    const rightStep = showDaily ? niceDaily.step : niceCum.step;
 
     const leftAxisRawMax = leftAxisDispMax * divUnit;
     const rightAxisRawMax = rightAxisDispMax * divUnit;
@@ -3756,12 +4423,12 @@ export async function bootDashboardEngine() {
 
     for (let i = 0; i <= 5; i++) {
       const y = padT + plotH - (plotH * i / 5);
-      const vL = leftAxisDispMax * i / 5;
-      const vR = rightAxisDispMax * i / 5;
+      const vL = leftStep * i;
+      const vR = rightStep * i;
       svg += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="2,2"/>`;
-      svg += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" fill="var(--text-muted)" font-size="9.5" font-weight="600">${fmtAxisTick(vL)}</text>`;
+      svg += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" fill="var(--text-muted)" font-size="9.5" font-weight="600">${fmtAxisTick(vL, leftStep)}</text>`;
       if (showDaily) {
-        svg += `<text x="${w - padR + 6}" y="${y + 3}" text-anchor="start" fill="var(--text-muted)" font-size="9.5" font-weight="600">${fmtAxisTick(vR)}</text>`;
+        svg += `<text x="${w - padR + 6}" y="${y + 3}" text-anchor="start" fill="var(--text-muted)" font-size="9.5" font-weight="600">${fmtAxisTick(vR, rightStep)}</text>`;
       }
     }
 
@@ -3991,7 +4658,7 @@ export async function bootDashboardEngine() {
 
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td><span class="clickable-cell" onclick="drillToMiniFactory('${g.mf.replace(/'/g, "\\'")}')">${escHtml(g.mf)}</span></td>
+          <td><span class="clickable-cell" onclick="drillToMiniFactory('${String(g.mf ?? "").replace(/'/g, "\\'")}')">${escHtml(g.mf)}</span></td>
           <td class="num">${fmtQty(g.tot_month_plan_q)}</td>
           <td class="num" style="color:var(--blue);font-weight:700">${fmtQty(g.day_plan_q)}</td>
           <td class="num" style="color:var(--green);font-weight:800">${fmtQty(g.day_act_q)}</td>
@@ -4068,7 +4735,7 @@ export async function bootDashboardEngine() {
 
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td><span class="clickable-cell" onclick="drillToMiniFactory('${g.mf.replace(/'/g, "\\'")}')">${escHtml(g.mf)}</span></td>
+          <td><span class="clickable-cell" onclick="drillToMiniFactory('${String(g.mf ?? "").replace(/'/g, "\\'")}')">${escHtml(g.mf)}</span></td>
           <td class="num">${fmtVal(g.tot_month_plan_v)}</td>
           <td class="num" style="color:var(--blue);font-weight:700">${fmtVal(g.day_plan_v)}</td>
           <td class="num" style="color:var(--green);font-weight:800">${fmtVal(g.day_act_v)}</td>
@@ -4111,7 +4778,8 @@ export async function bootDashboardEngine() {
       qtyRows.forEach(g => {
         const mfDevs = DEV_LIST.filter(d =>
           d["Mini Factory"] === g.mf &&
-          (!d["Product Number"] || d["Product Number"] === "ALL" || d["Level"] === "MF")
+          (!d["Product Number"] || d["Product Number"] === "ALL" || d["Level"] === "MF") &&
+          matches4MStatusFilter(d)
         );
         const mfKey = `MF::${g.mf}::ALL`;
 
@@ -4130,7 +4798,7 @@ export async function bootDashboardEngine() {
             <td class="center">--</td>
             <td class="center">--</td>
             <td class="center">
-              <button class="btn-log" onclick="openNew4MModal('${mfKey}', 'MF', '${g.mf.replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+ Add 4M</button>
+              <button class="btn-log" onclick="openNew4MModal('${String(mfKey ?? "").replace(/'/g, "\\'")}', 'MF', '${String(g.mf ?? "").replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+ Add 4M</button>
             </td>
           `;
           tb4mStrip.appendChild(tr);
@@ -4159,12 +4827,12 @@ export async function bootDashboardEngine() {
               <td class="wrap-cell">${partTag}${escHtml(dev["Issues"] || "--")}</td>
               <td class="wrap-cell">${escHtml(dev["Action Taken"] || "--")}</td>
               <td>${escHtml(dev["Responsible"] || "--")}</td>
-              <td style="white-space:nowrap">${escHtml(dev["Target Date"] || "--")}</td>
+              <td style="white-space:nowrap">${format4MTargetDateCell(dev)}</td>
               <td class="center">${recBadge}</td>
               <td class="center">${escVal}</td>
               <td class="center" style="white-space:nowrap">
                 <button class="btn-edit" onclick="openEdit4MModal('${escHtml(dev.Entry_ID)}')">Edit</button>
-                <button class="btn-log" onclick="openNew4MModal('${mfKey}', 'MF', '${g.mf.replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+4M</button>
+                <button class="btn-log" onclick="openNew4MModal('${String(mfKey ?? "").replace(/'/g, "\\'")}', 'MF', '${String(g.mf ?? "").replace(/'/g, "\\'")}', 'ALL', 'Mini Factory Summary')">+4M</button>
               </td>
             `;
             tb4mStrip.appendChild(tr);
@@ -4239,6 +4907,23 @@ export async function bootDashboardEngine() {
 
   function onPartTopNChange(val: string) {
     STATE.partTopN = val || "ALL";
+    renderAll();
+  }
+
+  function matches4MStatusFilter(dev: any): boolean {
+    const f = STATE.m4StatusFilter || "OPEN";
+    if (f === "ALL") return true;
+    const st = String(dev?.["Status"] || "Open").trim().toLowerCase();
+    if (f === "CLOSED") return st === "closed";
+    return st !== "closed";
+  }
+
+  function set4MStatusFilter(mode: string) {
+    STATE.m4StatusFilter = mode || "OPEN";
+    const s1 = document.getElementById("sel-deu-4m-status") as HTMLSelectElement | null;
+    const s2 = document.getElementById("sel-exec2-4m-status") as HTMLSelectElement | null;
+    if (s1) s1.value = STATE.m4StatusFilter;
+    if (s2) s2.value = STATE.m4StatusFilter;
     renderAll();
   }
 
@@ -4413,7 +5098,7 @@ export async function bootDashboardEngine() {
 
       const selDateDevs = (r.devs || []).filter((d: any) => is4MForSelectedDate(d, snap.selDate));
       const openHistCnt = (r.devs || []).filter((d: any) => isOpen4MStatus(d)).length;
-      const histBtnHtml = `<button class="btn-xs" style="margin-left:4px;border-color:var(--amber);color:var(--amber);" onclick="openProductOpen4MHistoryPopout('${r.key.replace(/'/g, "\\'")}', '${r.mf.replace(/'/g, "\\'")}', '${r.part.replace(/'/g, "\\'")}', '${r.name.replace(/'/g, "\\'")}')" title="View Open 4M History for this Product">📜 Open History (${openHistCnt})</button>`;
+      const histBtnHtml = `<button class="btn-xs" style="margin-left:4px;border-color:var(--amber);color:var(--amber);" onclick="openProductOpen4MHistoryPopout('${String(r.key ?? "").replace(/'/g, "\\'")}', '${String(r.mf ?? "").replace(/'/g, "\\'")}', '${String(r.part ?? "").replace(/'/g, "\\'")}', '${String(r.name ?? "").replace(/'/g, "\\'")}')" title="View Open 4M History for this Product">📜 Open History (${openHistCnt})</button>`;
 
       const devHtml = selDateDevs.length > 0
         ? selDateDevs.map((d: any) => {
@@ -4440,7 +5125,7 @@ export async function bootDashboardEngine() {
 
       const tr = document.createElement("tr");
       let rowHtml = "";
-      if (isVis("add4m")) rowHtml += `<td class="center"><button class="btn-log" onclick="openNew4MModal('${r.key.replace(/'/g, "\\'")}', 'PART', '${r.mf.replace(/'/g, "\\'")}', '${r.part.replace(/'/g, "\\'")}', '${r.name.replace(/'/g, "\\'")}')">+ Add 4M</button></td>`;
+      if (isVis("add4m")) rowHtml += `<td class="center"><button class="btn-log" onclick="openNew4MModal('${String(r.key ?? "").replace(/'/g, "\\'")}', 'PART', '${String(r.mf ?? "").replace(/'/g, "\\'")}', '${String(r.part ?? "").replace(/'/g, "\\'")}', '${String(r.name ?? "").replace(/'/g, "\\'")}')">+ Add 4M</button></td>`;
       if (isVis("mf")) rowHtml += `<td>${escHtml(r.mf)}</td>`;
       if (isVis("part")) rowHtml += `<td style="font-weight:800">${escHtml(r.part)}</td>`;
       if (isVis("name")) rowHtml += `<td>${escHtml(r.name)}</td>`;
@@ -4558,7 +5243,7 @@ export async function bootDashboardEngine() {
         <td class="wrap-cell">${escHtml(d["Issues"])}</td>
         <td class="wrap-cell">${escHtml(d["Action Taken"])}</td>
         <td>${escHtml(d["Responsible"])}</td>
-        <td style="white-space:nowrap">${escHtml(d["Target Date"])}</td>
+        <td style="white-space:nowrap">${format4MTargetDateCell(d)}</td>
         <td class="center">${recHtml}</td>
         <td class="center">${escHtmlBadge}</td>
         <td class="center">
@@ -4940,15 +5625,125 @@ export async function bootDashboardEngine() {
     }
   }
 
-  function configure4MModalForRole(isEdit: boolean, shiftVal = "", entryDateVal = "") {
+  let IS_SAVING_4M = false;
+
+  function set4MModalBanner(type: "" | "info" | "ok" | "err", text: string) {
+    const el = document.getElementById("m-4m-status-msg");
+    if (!el) return;
+    if (!type || !text) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    if (type === "err") {
+      el.style.background = "rgba(220,38,38,0.08)";
+      el.style.border = "1px solid rgba(220,38,38,0.35)";
+      el.style.color = "var(--red)";
+    } else if (type === "ok") {
+      el.style.background = "rgba(5,150,105,0.08)";
+      el.style.border = "1px solid rgba(5,150,105,0.35)";
+      el.style.color = "var(--green)";
+    } else {
+      el.style.background = "rgba(37,99,235,0.08)";
+      el.style.border = "1px solid rgba(37,99,235,0.35)";
+      el.style.color = "var(--blue)";
+    }
+    el.textContent = text;
+  }
+
+  function set4MModalButtonsState(opts: { disabled: boolean; saveLabel?: string; mfmLabel?: string }) {
+    const saveBtn = document.getElementById("btn-save-4m") as HTMLButtonElement | null;
+    const mfmBtn = document.getElementById("btn-save-4m-mfm") as HTMLButtonElement | null;
+    const delBtn = document.getElementById("btn-del-4m") as HTMLButtonElement | null;
+    if (saveBtn) {
+      saveBtn.disabled = opts.disabled;
+      saveBtn.style.opacity = opts.disabled ? "0.55" : "1";
+      saveBtn.style.cursor = opts.disabled ? "not-allowed" : "pointer";
+      if (opts.saveLabel !== undefined) saveBtn.textContent = opts.saveLabel;
+    }
+    if (mfmBtn) {
+      mfmBtn.disabled = opts.disabled;
+      mfmBtn.style.opacity = opts.disabled ? "0.55" : "1";
+      mfmBtn.style.cursor = opts.disabled ? "not-allowed" : "pointer";
+      if (opts.mfmLabel !== undefined) mfmBtn.textContent = opts.mfmLabel;
+    }
+    if (delBtn) {
+      delBtn.disabled = opts.disabled;
+      delBtn.style.opacity = opts.disabled ? "0.55" : "1";
+      delBtn.style.cursor = opts.disabled ? "not-allowed" : "pointer";
+    }
+  }
+
+  function set4MModalFieldsDisabled(disabled: boolean) {
+    ["m-scope", "m-part-sel", "m-name", "m-4m", "m-rec", "m-issues", "m-action", "m-resp", "m-target", "m-esc", "m-status", "m-mfm-remark"].forEach(id => {
+      const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
+      if (el) el.disabled = disabled;
+    });
+  }
+
+  function navigateTo4MLandingPage() {
+    if (!CURRENT_USER) return;
+    if (CURRENT_USER.role === "TEAM_LEADER") {
+      switchTab("team-leader", null);
+      const pnl = document.getElementById("pnl-tl-4m");
+      if (pnl) {
+        pnl.classList.remove("collapsed");
+        setTimeout(() => pnl.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+      }
+      return;
+    }
+    const allowed = getAllowedTabsForUser(CURRENT_USER);
+    if (allowed.includes("workflow")) {
+      WF_FILTER_MODE = "ALL";
+      document.getElementById("btn-wf-mine")?.classList.remove("active");
+      document.getElementById("btn-wf-all")?.classList.add("active");
+      switchTab("workflow", null);
+      const pnl = document.getElementById("pnl-wf-4m");
+      if (pnl) {
+        pnl.classList.remove("collapsed");
+        setTimeout(() => pnl.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+      }
+    } else {
+      switchTab(allowed[0] || "4m", null);
+    }
+  }
+
+  function configure4MModalForRole(isEdit: boolean, shiftVal = "", entryDateVal = "", existingStatus = "") {
     const isMfm = CURRENT_USER?.role === "MF_MANAGER";
-    const canDelete = isEdit && CURRENT_USER && ["PRODUCTION_COORDINATOR", "MF_MANAGER", "PLANT_HEAD", "OPERATION_HEAD"].includes(CURRENT_USER.role);
+    const isTL = CURRENT_USER?.role === "TEAM_LEADER";
+    const tlEditableStatuses = new Set(["", "RETURNED_TO_TL", "REJECTED_BY_COORDINATOR"]);
+    const isLockedForTL = Boolean(isEdit && isTL && !tlEditableStatuses.has(existingStatus));
+    const canDelete = isEdit && canDoAction("A6");
+
+    IS_SAVING_4M = false;
+    set4MModalFieldsDisabled(isLockedForTL);
+    if (!isLockedForTL) {
+      const selPart = document.getElementById("m-part-sel") as HTMLSelectElement | null;
+      const scopeEl = document.getElementById("m-scope") as HTMLSelectElement | null;
+      if (selPart && scopeEl) selPart.disabled = scopeEl.value === "ALL";
+    }
+
     const mfmWrap = document.getElementById("m-mfm-remark-wrap");
     if (mfmWrap) mfmWrap.style.display = isMfm ? "block" : "none";
     const mfmBtn = document.getElementById("btn-save-4m-mfm");
     if (mfmBtn) mfmBtn.style.display = isMfm ? "inline-block" : "none";
     const delBtn = document.getElementById("btn-del-4m");
     if (delBtn) delBtn.style.display = canDelete ? "inline-block" : "none";
+
+    if (isLockedForTL) {
+      const stageLbl = wfStatusMeta(existingStatus).label;
+      set4MModalBanner("info", `This 4M entry has already been submitted (${stageLbl}) and is locked. It can only be edited if returned or rejected.`);
+      set4MModalButtonsState({ disabled: true, saveLabel: "✓ Already Submitted" });
+    } else {
+      set4MModalBanner("", "");
+      set4MModalButtonsState({
+        disabled: false,
+        saveLabel: isEdit ? "Update 4M Action" : "Save 4M Action",
+        mfmLabel: "✓ Finalize & Escalate to Plant Head",
+      });
+    }
+
     const setVal = (id: string, v: string) => {
       const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
       if (el) el.value = v;
@@ -5037,7 +5832,7 @@ export async function bootDashboardEngine() {
     setVal("m-esc", existing["Escalation"] || "None");
     setVal("m-status", existing["Status"] || "Open");
     setVal("m-mfm-remark", existing["MF_Manager_Remark"] || "");
-    configure4MModalForRole(true, existing.Shift || "ALL", existing.Entry_Date || "");
+    configure4MModalForRole(true, existing.Shift || "ALL", existing.Entry_Date || "", String(existing.Workflow_Status || ""));
     document.getElementById("modal-4m")?.classList.add("open");
   }
 
@@ -5046,9 +5841,17 @@ export async function bootDashboardEngine() {
   }
 
   async function save4MModal(mfManagerSubmit = false) {
+    if (IS_SAVING_4M) return;
+    const saveBtn = document.getElementById("btn-save-4m") as HTMLButtonElement | null;
+    if (saveBtn?.disabled) return;
+
     const getVal = (id: string) => (document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null)?.value || "";
-    let entryId = getVal("m-entry-id");
-    if (!entryId) entryId = "DEV_" + Date.now();
+    const entryIdInput = document.getElementById("m-entry-id") as HTMLInputElement | null;
+    let entryId = getVal("m-entry-id").trim();
+    if (!entryId) {
+      entryId = "DEV_" + Date.now();
+      if (entryIdInput) entryIdInput.value = entryId;
+    }
     const payload: any = {
       Entry_ID: entryId,
       Key: getVal("m-key"),
@@ -5071,6 +5874,14 @@ export async function bootDashboardEngine() {
       mf_manager_submit: Boolean(mfManagerSubmit),
     };
 
+    IS_SAVING_4M = true;
+    set4MModalBanner("info", "Submitting 4M entry...");
+    set4MModalButtonsState({
+      disabled: true,
+      saveLabel: mfManagerSubmit ? "Save 4M Action" : "⏳ Submitting...",
+      mfmLabel: mfManagerSubmit ? "⏳ Submitting..." : "✓ Finalize & Escalate to Plant Head",
+    });
+
     try {
       const res = await apiFetch("/api/save_4m", {
         method: "POST",
@@ -5085,19 +5896,44 @@ export async function bootDashboardEngine() {
           DEV_LIST = j.deviations;
           renderAll();
         }
-        if (CURRENT_USER?.role === "TEAM_LEADER") {
-          setRoleBanner("tl-status-msg", "ok", `✔ 4M Issue saved and routed to Shift ${escHtml(CURRENT_USER.assigned_shift)} Supervisor for verification.`);
-        } else if (mfManagerSubmit) {
-          setRoleBanner("wf-status-msg", "ok", "✔ Mini Factory 4M Deviation, Root Cause & Recoverability finalized and escalated to Plant Head.");
-        }
+        set4MModalButtonsState({ disabled: true, saveLabel: "✓ Submitted", mfmLabel: "✓ Submitted" });
+        const msgHtml = j.duplicate_prevented
+          ? "ℹ This 4M issue was already submitted — duplicate entry prevented."
+          : CURRENT_USER?.role === "TEAM_LEADER"
+            ? `✔ 4M Issue submitted and routed to Shift ${escHtml(CURRENT_USER.assigned_shift)} Supervisor for verification.`
+            : mfManagerSubmit
+              ? "✔ Mini Factory 4M Deviation, Root Cause & Recoverability finalized and escalated to Plant Head."
+              : "✔ 4M Deviation saved. Showing all past entries and their workflow stages below.";
         close4MModal();
+        navigateTo4MLandingPage();
+        if (CURRENT_USER?.role === "TEAM_LEADER") {
+          setRoleBanner("tl-status-msg", j.duplicate_prevented ? "info" : "ok", msgHtml);
+        } else {
+          setRoleBanner("wf-status-msg", j.duplicate_prevented ? "info" : "ok", msgHtml);
+        }
+        IS_SAVING_4M = false;
       } else {
         const msg = j.error || "Unable to save 4M issue.";
+        set4MModalBanner("err", msg);
         if (CURRENT_USER?.role === "TEAM_LEADER") setRoleBanner("tl-status-msg", "err", escHtml(msg));
         else setRoleBanner("wf-status-msg", "err", escHtml(msg));
+        IS_SAVING_4M = false;
+        set4MModalButtonsState({
+          disabled: false,
+          saveLabel: "Save 4M Action",
+          mfmLabel: "✓ Finalize & Escalate to Plant Head",
+        });
       }
     } catch {
-      setRoleBanner("tl-status-msg", "err", "Network error while saving 4M issue.");
+      const errMsg = "Network error while saving 4M issue. Please try again.";
+      set4MModalBanner("err", errMsg);
+      setRoleBanner("tl-status-msg", "err", errMsg);
+      IS_SAVING_4M = false;
+      set4MModalButtonsState({
+        disabled: false,
+        saveLabel: "Save 4M Action",
+        mfmLabel: "✓ Finalize & Escalate to Plant Head",
+      });
     }
   }
 
@@ -5305,6 +6141,7 @@ export async function bootDashboardEngine() {
   }
 
   async function generateExecutivePresentation() {
+    if (!canExportExec()) return;
     const snap = computeMetricsForSelectedDate();
     const prevMode = STATE.deuViewMode;
     const prevUnit = STATE.deuUnit;
@@ -5502,10 +6339,12 @@ export async function bootDashboardEngine() {
       const allVals = activeSeries.flatMap(k => cumBySeries[k]);
       const maxV = Math.max(0, ...allVals);
       const minV = Math.min(0, ...allVals);
-      const pad = Math.max(1, (maxV - minV) * 0.18);
-      const yTop = maxV + pad;
-      const yBot = minV - pad;
-      const span = Math.max(1, yTop - yBot);
+      const dataSpan = Math.max(0.01, maxV - minV);
+      const nicePpt = computeNiceAxis(dataSpan * 1.12, 4, true);
+      const yTop = Math.ceil((maxV + dataSpan * 0.06) / nicePpt.step) * nicePpt.step;
+      const yBot = minV < 0 ? Math.floor((minV - dataSpan * 0.06) / nicePpt.step) * nicePpt.step : 0;
+      const nTicksPpt = Math.max(1, Math.round((yTop - yBot) / nicePpt.step));
+      const span = Math.max(nicePpt.step, yTop - yBot);
 
       const pL = 56, pR = 54, pT = 56, pB = 26;
       const plotW = targetW - pL - pR;
@@ -5515,8 +6354,8 @@ export async function bootDashboardEngine() {
 
       ctx.strokeStyle = "#e2e8f0";
       ctx.lineWidth = 1;
-      for (let i = 0; i <= 4; i++) {
-        const tv = yBot + (span * i / 4);
+      for (let i = 0; i <= nTicksPpt; i++) {
+        const tv = yBot + nicePpt.step * i;
         const yy = toY(tv);
         ctx.beginPath();
         ctx.moveTo(pL, yy);
@@ -5525,7 +6364,7 @@ export async function bootDashboardEngine() {
         ctx.fillStyle = "#334155";
         ctx.font = "bold 10px Segoe UI, Arial, sans-serif";
         ctx.textAlign = "right";
-        ctx.fillText(fmtAxisTick(tv), pL - 6, yy + 3);
+        ctx.fillText(fmtAxisTick(tv, nicePpt.step), pL - 6, yy + 3);
       }
 
       const yZero = toY(0);
@@ -5833,8 +6672,229 @@ export async function bootDashboardEngine() {
       return c.toDataURL("image/png");
     }
 
-    const img4MPart1 = render4MMiniFactoryCardPng(1880, 265);
-    const img4MPart2 = render4MProductQtyCardPng(1880, 285);
+    // Native editable PPTX tables replace raster PNGs on Slide 6.
+    type NativePptCell = {
+      text: string;
+      color?: string;
+      bold?: boolean;
+      align?: "l" | "c" | "r";
+      fill?: string;
+      szPt?: number;
+    };
+
+    function buildNativePptxTableXml(
+      id: number,
+      name: string,
+      xIn: number,
+      yIn: number,
+      wIn: number,
+      hIn: number,
+      colWidthsIn: number[],
+      headerCells: NativePptCell[],
+      dataRows: NativePptCell[][]
+    ): string {
+      const totalRows = Math.max(1, dataRows.length + 1);
+      const hdrHIn = 0.28;
+      const bodyHIn = Math.max(0.24, (hIn - hdrHIn) / Math.max(1, dataRows.length));
+
+      const mkBordersAndFill = (fillHex: string) =>
+        `<a:lnL w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnL>` +
+        `<a:lnR w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnR>` +
+        `<a:lnT w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnT>` +
+        `<a:lnB w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnB>` +
+        `<a:solidFill><a:srgbClr val="${fillHex}"/></a:solidFill>`;
+
+      const mkCellXml = (cell: NativePptCell, defaultFill: string, defaultSz: number, defaultBold: boolean) => {
+        const align = cell.align || "l";
+        const color = cell.color || "0F172A";
+        const fill = cell.fill || defaultFill;
+        const sz = Math.round((cell.szPt || defaultSz) * 100);
+        const bold = cell.bold !== undefined ? cell.bold : defaultBold;
+        const rawText = String(cell.text ?? "").replace(/\r?\n/g, " ").trim();
+        const runXml = rawText
+          ? `<a:r><a:rPr lang="en-US" sz="${sz}" b="${bold ? "1" : "0"}" dirty="0"><a:solidFill><a:srgbClr val="${color}"/></a:solidFill><a:latin typeface="Segoe UI"/></a:rPr><a:t>${xmlEsc(rawText)}</a:t></a:r>`
+          : `<a:endParaRPr lang="en-US" sz="${sz}"/>`;
+        return `<a:tc><a:txBody><a:bodyPr wrap="square" lIns="45720" rIns="45720" tIns="22860" bIns="22860" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="${align}"/>${runXml}</a:p></a:txBody><a:tcPr marL="45720" marR="45720" marT="22860" marB="22860" anchor="ctr">${mkBordersAndFill(fill)}</a:tcPr></a:tc>`;
+      };
+
+      const gridXml = colWidthsIn.map(cw => `<a:gridCol w="${inToEmu(cw)}"/>`).join("");
+      const hdrRowXml = `<a:tr h="${inToEmu(hdrHIn)}">${headerCells.map(c => mkCellXml(c, "E2E8F0", 7.8, true)).join("")}</a:tr>`;
+      const bodyRowsXml = dataRows.map((row, ri) => {
+        const zebra = ri % 2 === 0 ? "FFFFFF" : "F8FAFC";
+        return `<a:tr h="${inToEmu(bodyHIn)}">${row.map(c => mkCellXml(c, zebra, 7.3, false)).join("")}</a:tr>`;
+      }).join("");
+
+      return `<p:graphicFrame>
+        <p:nvGraphicFramePr>
+          <p:cNvPr id="${id}" name="${xmlEsc(name)}"/>
+          <p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr>
+          <p:nvPr/>
+        </p:nvGraphicFramePr>
+        <p:xfrm><a:off x="${inToEmu(xIn)}" y="${inToEmu(yIn)}"/><a:ext cx="${inToEmu(wIn)}" cy="${inToEmu(hdrHIn + bodyHIn * Math.max(1, totalRows - 1))}"/></p:xfrm>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+            <a:tbl>
+              <a:tblPr firstRow="1" bandRow="1"><a:effectLst/></a:tblPr>
+              <a:tblGrid>${gridXml}</a:tblGrid>
+              ${hdrRowXml}
+              ${bodyRowsXml}
+            </a:tbl>
+          </a:graphicData>
+        </a:graphic>
+      </p:graphicFrame>`;
+    }
+
+    function buildSlide6Part1NativeXml(): string {
+      const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
+      const mfDeltaMap: Record<string, any> = {};
+      filteredParts.forEach((r: any) => {
+        if (!mfDeltaMap[r.mf]) mfDeltaMap[r.mf] = { mf: r.mf, is_mach: r.is_machining, cq: 0, cv: 0 };
+        mfDeltaMap[r.mf].cq += r.delta_cumm_q;
+        mfDeltaMap[r.mf].cv += r.delta_cumm_v;
+      });
+
+      const bodyRows: NativePptCell[][] = [];
+      Object.values(mfDeltaMap).forEach((g: any) => {
+        const devs = (DEV_LIST || []).filter(d =>
+          d["Mini Factory"] === g.mf &&
+          (!d["Product Number"] || d["Product Number"] === "ALL" || d["Level"] === "MF") &&
+          String(d["Status"] || "").trim().toLowerCase() !== "closed"
+        );
+        devs.forEach((d, idx) => {
+          const pNo = String(d["Product Number"] || "").trim();
+          const pNm = String(d["Product Name"] || "").trim();
+          const scopeLbl = (pNo && pNo !== "ALL") ? (pNm ? `${pNo} (${pNm})` : pNo) : (pNm || "All Products (Common)");
+          const cDeltaQ = idx === 0 ? ((g.cq >= 0 ? "+" : "") + fmtQty(g.cq)) : "";
+          const cDeltaV = idx === 0 ? (g.is_mach ? "--" : ((g.cv >= 0 ? "+" : "") + fmtVal(g.cv))) : "";
+          const cat = String(d["4M Category"] || "--");
+          const catColor = cat === "Machine" ? "DC2626" : (cat === "Material" ? "D97706" : (cat === "--" ? "64748B" : "2563EB"));
+          const due = get4MTargetDueInfo(d);
+          const rawTgt = String(d["Target Date"] || "--");
+          const tgtTxt = due.label ? `${rawTgt} (${due.label})` : rawTgt;
+          const tgtFill = due.status === "OVERDUE" ? "FEE2E2" : (due.status === "DUE_TODAY" ? "FEF3C7" : undefined);
+          const tgtColor = due.status === "OVERDUE" ? "B91C1C" : (due.status === "DUE_TODAY" ? "92400E" : "334155");
+
+          bodyRows.push([
+            { text: idx === 0 ? g.mf : `↳ ${g.mf}`, bold: true },
+            { text: cDeltaQ, bold: true, align: "r", color: cDeltaQ.startsWith("-") ? "DC2626" : "059669" },
+            { text: cDeltaV, bold: true, align: "r", color: cDeltaV.startsWith("-") ? "DC2626" : "059669" },
+            { text: scopeLbl, color: "475569" },
+            { text: cat, bold: true, align: "c", color: catColor },
+            { text: String(d["Issues"] || "--") },
+            { text: String(d["Action Taken"] || "--") },
+            { text: String(d["Responsible"] || "--") },
+            { text: tgtTxt, align: "c", bold: due.status === "OVERDUE" || due.status === "DUE_TODAY", color: tgtColor, fill: tgtFill },
+          ]);
+        });
+      });
+
+      const cappedRows = bodyRows.slice(0, 7);
+      if (cappedRows.length === 0) {
+        cappedRows.push([
+          { text: "--", align: "c", color: "64748B" },
+          { text: "--", align: "c", color: "64748B" },
+          { text: "--", align: "c", color: "64748B" },
+          { text: "All Products", color: "64748B" },
+          { text: "--", align: "c", color: "64748B" },
+          { text: "No open MiniFactory-level 4M deviations logged.", color: "64748B" },
+          { text: "--", color: "64748B" },
+          { text: "--", color: "64748B" },
+          { text: "--", align: "c", color: "64748B" },
+        ]);
+      }
+
+      const headers: NativePptCell[] = [
+        { text: "Mini Factory", align: "l" },
+        { text: "Cumm Delta (Qty)", align: "r" },
+        { text: "Cumm Delta (Val)", align: "r" },
+        { text: "Scope", align: "l" },
+        { text: "4M", align: "c" },
+        { text: "Issues / Root Cause", align: "l" },
+        { text: "Action Taken", align: "l" },
+        { text: "Responsible", align: "l" },
+        { text: "Target Date", align: "c" },
+      ];
+      const widths = [1.0, 0.95, 1.0, 1.35, 0.72, 3.2, 2.7, 1.02, 0.95]; // sum = 12.89"
+      return (
+        makeTextBoxXml(10, "M4P1Hdr", 0.22, 0.72, 12.89, 0.30,
+          makeParaXml("PART 1: MINIFACTORY OVERALL LEVEL — 4M DEVIATION & ROOT CAUSE (ALL PRODUCTS / COMMON)  |  Editable Native Table", 9.5, true, "FFFFFF", "l"),
+          "17365D"
+        ) +
+        buildNativePptxTableXml(11, "M4Part1Table", 0.22, 1.02, 12.89, 2.52, widths, headers, cappedRows)
+      );
+    }
+
+    function buildSlide6Part2NativeXml(): string {
+      const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
+      const sortedParts = [...filteredParts]
+        .sort((a: any, b: any) => a.delta_day_v - b.delta_day_v || a.delta_day_q - b.delta_day_q)
+        .slice(0, 8);
+
+      const headers: NativePptCell[] = [
+        { text: "MF", align: "l" },
+        { text: "Product No.", align: "l" },
+        { text: "Product Name", align: "l" },
+        { text: "Day Plan", align: "r" },
+        { text: "Day Act", align: "r" },
+        { text: "Date Delta", align: "r" },
+        { text: "4M Category", align: "c" },
+        { text: "Issues", align: "l" },
+        { text: "Action Taken", align: "l" },
+        { text: "Responsible", align: "l" },
+        { text: "Target Date", align: "c" },
+        { text: "Recoverable?", align: "c" },
+        { text: "Escalation", align: "c" },
+      ];
+      const widths = [0.50, 0.78, 1.35, 0.58, 0.58, 0.65, 0.66, 1.90, 2.05, 0.95, 0.90, 0.74, 1.25]; // sum = 12.89"
+
+      const bodyRows: NativePptCell[][] = sortedParts.map((p: any) => {
+        const allPartDevs = (p.devs || []);
+        const openDevs = allPartDevs.filter((d: any) => isOpen4MStatus(d));
+        const pool = openDevs.length > 0 ? openDevs : allPartDevs;
+        const dev = pool.find((d: any) => is4MForSelectedDate(d, snap.selDate)) || pool[0] || {};
+        const cat4m = String(dev["4M Category"] || "--");
+        const catColor = cat4m === "Machine" ? "DC2626" : (cat4m === "Material" ? "D97706" : (cat4m === "--" ? "64748B" : "2563EB"));
+        const recTxt = String(dev["Recoverable"] || "--");
+        const escTxt = String(dev["Escalation"] || "None");
+        const due = get4MTargetDueInfo(dev);
+        const rawTgt = String(dev["Target Date"] || "--");
+        const tgtTxt = due.label ? `${rawTgt} (${due.label})` : rawTgt;
+        const tgtFill = due.status === "OVERDUE" ? "FEE2E2" : (due.status === "DUE_TODAY" ? "FEF3C7" : undefined);
+        const tgtColor = due.status === "OVERDUE" ? "B91C1C" : (due.status === "DUE_TODAY" ? "92400E" : "334155");
+
+        return [
+          { text: String(p.mf), bold: true },
+          { text: String(p.part), bold: true, color: "2563EB" },
+          { text: String(p.name) },
+          { text: fmtQty(p.day_plan_q), align: "r" },
+          { text: fmtQty(p.day_act_q), align: "r", color: "059669" },
+          { text: (p.delta_day_q >= 0 ? "+" : "") + fmtQty(p.delta_day_q), align: "r", bold: true, color: p.delta_day_q < 0 ? "DC2626" : "059669" },
+          { text: cat4m, align: "c", bold: cat4m !== "--", color: catColor },
+          { text: String(dev["Issues"] || "--") },
+          { text: String(dev["Action Taken"] || "--") },
+          { text: String(dev["Responsible"] || "--") },
+          { text: tgtTxt, align: "c", bold: due.status === "OVERDUE" || due.status === "DUE_TODAY", color: tgtColor, fill: tgtFill },
+          { text: recTxt, align: "c", bold: recTxt !== "--", color: recTxt === "No" ? "DC2626" : (recTxt === "Yes" ? "059669" : "64748B") },
+          { text: escTxt, align: "c", bold: escTxt !== "None" && escTxt !== "--", color: (escTxt && escTxt !== "None" && escTxt !== "--") ? "DC2626" : "475569" },
+        ];
+      });
+
+      if (bodyRows.length === 0) {
+        bodyRows.push(headers.map((_, ci) => ({
+          text: ci === 7 ? "No product delta rows for selected date." : "--",
+          align: "c" as const,
+          color: "64748B",
+        })));
+      }
+
+      return (
+        makeTextBoxXml(12, "M4P2Hdr", 0.22, 3.68, 12.89, 0.30,
+          makeParaXml(`PART 2: MINIFACTORY-WISE PRODUCT LEVEL — TOP 8 BY DATE DELTA VALUE (SELECTED DATE: ${snap.displayDate})  |  Unit : Qty  |  Editable Native Table`, 9.2, true, "FFFFFF", "l"),
+          "0F766E"
+        ) +
+        buildNativePptxTableXml(13, "M4Part2Table", 0.22, 3.98, 12.89, 2.94, widths, headers, bodyRows)
+      );
+    }
 
     let ddmmyyyy = snap.displayDate || "";
     if (snap.selDate && snap.selDate.includes("-")) {
@@ -5905,7 +6965,7 @@ export async function bootDashboardEngine() {
       makeTextBoxXml(4, "Meta", 0.85, 3.85, 11.6, 1.0,
         makeParaXml(dateWorkLine, 13, false, "475569", "l") +
         makeParaXml("Metric : Value ( mINR) & Metric : Quantity (Nos)  |  4M Deviation & Root Cause", 12, true, "0F766E", "l") +
-        makeParaXml("Version: Executive_Summary_Combined_v32.py", 8.5, false, "94A3B8", "l")
+        makeParaXml("Version: Executive_Summary_Combined_v33.py", 8.5, false, "94A3B8", "l")
       ) +
       makeTextBoxXml(5, "FooterBar", 0, 7.15, 13.333, 0.35,
         makeParaXml("KSPG Automotive India Pvt. Ltd.  |  Daily Production MIS", 10, true, "FFFFFF", "r"),
@@ -5924,7 +6984,7 @@ export async function bootDashboardEngine() {
       (val1B ? makePicXml(7, "Val1B", "rId3", 0.22, 3.88, 6.38, 3.04) : "") +
       (valWk ? makePicXml(8, "ValWk", "rId4", 6.72, 0.74, 6.38, 3.04) : "") +
       (imgDeltaValChart ? makePicXml(9, "ValDeltaLine", "rId5", 6.72, 3.88, 6.38, 3.04) : "") +
-      makeTextBoxXml(10, "Ftr2L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v32", 8.5, false, "64748B", "l")) +
+      makeTextBoxXml(10, "Ftr2L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v33", 8.5, false, "64748B", "l")) +
       makeTextBoxXml(11, "Ftr2R", 10.5, 7.05, 2.6, 0.35, makeParaXml("Value 1 / 2", 10, true, "17365D", "r"));
     const slide2Xml = wrapSlideXml("F1F5F9", s2Shapes);
 
@@ -5939,7 +6999,7 @@ export async function bootDashboardEngine() {
       (valM2 ? makePicXml(7, "ValM2", "rId3", 6.72, 0.74, 6.38, 3.04) : "") +
       (valM3 ? makePicXml(8, "ValM3", "rId4", 0.22, 3.88, 6.38, 3.04) : "") +
       (valMC ? makePicXml(9, "ValMC", "rId5", 6.72, 3.88, 6.38, 3.04) : "") +
-      makeTextBoxXml(10, "Ftr3L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v32", 8.5, false, "64748B", "l")) +
+      makeTextBoxXml(10, "Ftr3L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Value are based on Sales Rate  •  v33", 8.5, false, "64748B", "l")) +
       makeTextBoxXml(11, "Ftr3R", 10.5, 7.05, 2.6, 0.35, makeParaXml("Value 2 / 2", 10, true, "17365D", "r"));
     const slide3Xml = wrapSlideXml("F1F5F9", s3Shapes);
 
@@ -5980,9 +7040,9 @@ export async function bootDashboardEngine() {
         "Unit : Qty",
         "17365D"
       ) +
-      (img4MPart1 ? makePicXml(6, "M4Part1", "rId2", 0.22, 0.72, 12.89, 2.98) : "") +
-      (img4MPart2 ? makePicXml(7, "M4Part2", "rId3", 0.22, 3.80, 12.89, 3.16) : "") +
-      makeTextBoxXml(8, "Ftr6L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Part 1: MiniFactory Level  |  Part 2: MiniFactory-Wise Product Level Top 8 by Date Delta Val (Unit : Qty)", 10, true, "475569", "l")) +
+      buildSlide6Part1NativeXml() +
+      buildSlide6Part2NativeXml() +
+      makeTextBoxXml(8, "Ftr6L", 0.22, 7.05, 8.5, 0.35, makeParaXml("Part 1: MiniFactory Level  |  Part 2: MiniFactory-Wise Product Level Top 8 by Date Delta Val (Native Editable Tables)", 9.5, true, "475569", "l")) +
       makeTextBoxXml(9, "Ftr6R", 10.5, 7.05, 2.6, 0.35, makeParaXml("4M & Root Cause", 10, true, "17365D", "r"));
     const slide6Xml = wrapSlideXml("F1F5F9", s6Shapes);
 
@@ -6135,12 +7195,7 @@ export async function bootDashboardEngine() {
   ${qtyMC ? '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/qtyMC.png"/>' : ""}
 </Relationships>`;
 
-    const s6Rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-  ${img4MPart1 ? '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/m4Part1.png"/>' : ""}
-  ${img4MPart2 ? '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/m4Part2.png"/>' : ""}
-</Relationships>`;
+    const s6Rels = baseSlideRels;
 
     const zipEntries: Array<{ name: string; data: string | Uint8Array }> = [
       { name: "[Content_Types].xml", data: contentTypesXml },
@@ -6184,8 +7239,6 @@ export async function bootDashboardEngine() {
     if (qtyM2) zipEntries.push({ name: "ppt/media/qtyM2.png", data: dataUrlToUint8Array(qtyM2) });
     if (qtyM3) zipEntries.push({ name: "ppt/media/qtyM3.png", data: dataUrlToUint8Array(qtyM3) });
     if (qtyMC) zipEntries.push({ name: "ppt/media/qtyMC.png", data: dataUrlToUint8Array(qtyMC) });
-    if (img4MPart1) zipEntries.push({ name: "ppt/media/m4Part1.png", data: dataUrlToUint8Array(img4MPart1) });
-    if (img4MPart2) zipEntries.push({ name: "ppt/media/m4Part2.png", data: dataUrlToUint8Array(img4MPart2) });
 
     const pptxBlob = buildStoredZipBlob(zipEntries);
     const a = document.createElement("a");
@@ -6433,6 +7486,15 @@ export async function bootDashboardEngine() {
       populatePeriodSelectors(j.periods);
     }
 
+    const folderDz = document.getElementById("ifm-folder-dropzone");
+    const filesDz = document.getElementById("ifm-files-dropzone");
+    const canBulk = Boolean(j.can_bulk_upload);
+    if (folderDz) folderDz.style.display = canBulk ? "" : "none";
+    if (filesDz) {
+      const canAny = canBulk || (j.file_permissions && Object.values(j.file_permissions).some(Boolean));
+      filesDz.style.display = canAny ? "" : "none";
+    }
+
     // 1. Standard Input Files 4-Column Status Grid (matching Screenshot 1)
     const stdList = j.standard_inputs || [];
     const presentCount = stdList.filter((s: any) => s.present).length;
@@ -6591,6 +7653,7 @@ export async function bootDashboardEngine() {
 
     const fd = new FormData();
     fd.append("period", STATE.periodYm);
+    fd.append("isBulk", _isFolder ? "true" : "false");
     fd.append("relPaths", JSON.stringify(matchedFiles.map(m => m.relPath)));
     matchedFiles.forEach((m) => fd.append("files", m.file));
 
@@ -6643,9 +7706,18 @@ export async function bootDashboardEngine() {
     const selTgt = document.getElementById("sel-target-src") as HTMLSelectElement | null;
     if (selTgt) selTgt.value = STATE.targetSrc;
     populateDropdowns();
+    {
+      const calArr: any[] = DATA?.meta?.calendar || [];
+      if (calArr.length) {
+        STATE.dateRangeStart = String(calArr[0].date);
+        STATE.dateRangeEnd = STATE.selectedDate || String(DATA?.meta?.default_ref_date || calArr[calArr.length - 1].date);
+        STATE.dateRangePreset = "MTD";
+      }
+    }
     if (CURRENT_USER) {
       enforceRoleDefaultFilters(CURRENT_USER);
     }
+    syncDateRangeControls();
     renderAll();
 
     const subMeta = document.getElementById("hdr-sub-meta");
@@ -6829,20 +7901,23 @@ export async function bootDashboardEngine() {
       const srcCls = String(r.source || "EXCEL").toUpperCase() === "MANUAL" ? "manual" : "excel";
       const srcLbl = srcCls === "manual" ? "MANUAL" : "EXCEL";
       const dayTot = Number(r.shift_a || 0) + Number(r.shift_b || 0) + Number(r.shift_c || 0);
+      const canEditPlan = canDoAction("A3");
       return `<tr>
         <td><strong>${escHtml(r.mf)}</strong></td>
         <td>${escHtml(r.line || r.mf)}</td>
         <td><code>${escHtml(r.part)}</code></td>
         <td class="wrap-cell">${escHtml(r.name || r.part)}</td>
-        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-a-${idx}" value="${Number(r.shift_a || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
-        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-b-${idx}" value="${Number(r.shift_b || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
-        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-c-${idx}" value="${Number(r.shift_c || 0)}" oninput="onPlannerInputChange(${idx})" /></td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-a-${idx}" value="${Number(r.shift_a || 0)}" oninput="onPlannerInputChange(${idx})" ${canEditPlan ? "" : "disabled"} /></td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-b-${idx}" value="${Number(r.shift_b || 0)}" oninput="onPlannerInputChange(${idx})" ${canEditPlan ? "" : "disabled"} /></td>
+        <td class="num"><input type="number" min="0" step="1" class="inline-num-inp" id="pl-c-${idx}" value="${Number(r.shift_c || 0)}" oninput="onPlannerInputChange(${idx})" ${canEditPlan ? "" : "disabled"} /></td>
         <td class="num"><strong id="pl-tot-${idx}" style="color:var(--blue);">${fmtQty(dayTot)}</strong></td>
         <td class="num" style="color:var(--text-muted);">${mRef > 0 ? fmtQty(mRef) : "--"}</td>
         <td class="center"><span class="src-badge ${srcCls}">${srcLbl}</span></td>
         <td class="center" style="white-space:nowrap;">
-          <button class="btn-edit" onclick="saveSinglePlannerRow(${idx})" title="Save this row">Save</button>
-          <button class="btn-xs" style="color:var(--red);border-color:var(--red);margin-left:3px;" onclick="deletePlannerRow(${idx})" title="Remove row from date plan">✕</button>
+          ${canEditPlan
+            ? `<button class="btn-edit" onclick="saveSinglePlannerRow(${idx})" title="Save this row">Save</button>
+               <button class="btn-xs" style="color:var(--red);border-color:var(--red);margin-left:3px;" onclick="deletePlannerRow(${idx})" title="Remove row from date plan">✕</button>`
+            : `<span style="font-size:10px;color:var(--text-muted);">View only</span>`}
         </td>
       </tr>`;
     }).join("");
@@ -7301,6 +8376,10 @@ export async function bootDashboardEngine() {
           if (d.Shift && d.Shift !== "ALL" && String(d.Shift).toUpperCase() !== shift) return false;
         }
         return true;
+      }).sort((a: any, b: any) => {
+        const da = String(a["Updated At"] || a.Entry_Date || a.Report_Date || "");
+        const db = String(b["Updated At"] || b.Entry_Date || b.Report_Date || "");
+        return db.localeCompare(da);
       });
       const title4m = document.getElementById("tl-4m-title");
       if (title4m) {
@@ -7309,7 +8388,11 @@ export async function bootDashboardEngine() {
       if (!scopedDevs.length) {
         tb4m.innerHTML = `<tr><td colspan="10" class="center" style="padding:14px;color:var(--text-muted);">No 4M issues logged yet for ${escHtml(STATE.tlMf)} Shift ${escHtml(shift)}. Click <strong>+ 4M</strong> on any product row or <strong>+ Add Common 4M Issue</strong> above.</td></tr>`;
       } else {
+        const tlReworkStatuses = new Set(["", "RETURNED_TO_TL", "REJECTED_BY_COORDINATOR"]);
         tb4m.innerHTML = scopedDevs.map((d: any) => {
+          const st = String(d.Workflow_Status || "PENDING_SUPERVISOR");
+          const isTLLocked = CURRENT_USER?.role === "TEAM_LEADER" && !tlReworkStatuses.has(st);
+          const dateTxt = d.Entry_Date || d.Report_Date || (d["Updated At"] ? String(d["Updated At"]).slice(0, 10) : "");
           const remarksTrail = [
             d.Supervisor_Remark ? `Sup: ${d.Supervisor_Remark}` : "",
             d.Coordinator_Remark ? `Coord (${d.Coordinator_Decision || ""}): ${d.Coordinator_Remark}` : "",
@@ -7318,16 +8401,16 @@ export async function bootDashboardEngine() {
             d.Op_Head_Remark ? `OH: ${d.Op_Head_Remark}` : "",
           ].filter(Boolean).join(" • ") || "--";
           return `<tr>
-            <td><strong>${escHtml(d["Mini Factory"])}</strong> <span class="pill purple">Shift ${escHtml(d.Shift || "ALL")}</span></td>
+            <td><strong>${escHtml(d["Mini Factory"])}</strong> <span class="pill purple">Shift ${escHtml(d.Shift || "ALL")}</span>${dateTxt ? `<div style="font-size:9px;color:var(--text-muted);margin-top:2px;">${escHtml(dateTxt)}</div>` : ""}</td>
             <td><code>${escHtml(d["Product Number"])}</code><div style="font-size:9.5px;color:var(--text-muted);">${escHtml(d["Product Name"])}</div></td>
             <td class="center"><span class="m4-badge m4-${escHtml(d["4M Category"])}">${escHtml(d["4M Category"])}</span></td>
             <td class="wrap-cell">${escHtml(d.Issues)}</td>
             <td class="wrap-cell">${escHtml(d["Action Taken"])}</td>
             <td class="center"><span class="${d.Recoverable === "Yes" ? "rec-yes" : "rec-no"}">${escHtml(d.Recoverable || "Yes")}</span></td>
             <td class="center">${d.Escalation && d.Escalation !== "None" ? `<span class="esc-badge">${escHtml(d.Escalation)}</span>` : `<span class="esc-none">None</span>`}</td>
-            <td class="center">${wfStatusBadgeHtml(d.Workflow_Status || "PENDING_SUPERVISOR")}</td>
+            <td class="center">${wfStatusBadgeHtml(st)}${format4MOverdueSubline(d)}</td>
             <td class="wrap-cell" style="font-size:9.5px;">${escHtml(remarksTrail)}</td>
-            <td class="center"><button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">Edit</button></td>
+            <td class="center"><button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">${isTLLocked ? "View" : "Edit"}</button></td>
           </tr>`;
         }).join("");
       }
@@ -7548,8 +8631,8 @@ export async function bootDashboardEngine() {
     const tabBtn = document.getElementById("btn-tab-workflow");
     if (tabBtn) {
       tabBtn.textContent = myPendingTotal > 0
-        ? `11. Approval & Escalation Hub (${myPendingTotal})`
-        : "11. Approval & Escalation Hub";
+        ? `10. Approval & Escalation Hub (${myPendingTotal})`
+        : "10. Approval & Escalation Hub";
     }
 
     // Render 6-stage pipeline stepper
@@ -7602,7 +8685,7 @@ export async function bootDashboardEngine() {
             s.op_head_by ? `OH: ${s.op_head_by}${s.op_head_remark ? ` ("${s.op_head_remark}")` : ""}` : "",
           ].filter(Boolean).join(" → ") || "--";
 
-          const canAct = st === targetStage || (role === "OPERATION_HEAD" && st !== "APPROVED_OPERATION_HEAD");
+          const canAct = canDoAction("A7") && (st === targetStage || role === "DATA_ADMIN");
           let actionBtns = `<span style="font-size:10px;color:var(--text-muted);">--</span>`;
           if (canAct) {
             if (role === "SHIFT_SUPERVISOR") {
@@ -7617,15 +8700,11 @@ export async function bootDashboardEngine() {
               actionBtns = `
                 <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'APPROVE_ESCALATE')">✓ To Plant Head</button>
                 <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩ Return</button>`;
-            } else if (role === "PLANT_HEAD") {
+            } else if (role === "PLANT_HEAD" || role === "DATA_ADMIN" || role === "PRODUCTION_PLANNER") {
               actionBtns = `
                 <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'APPROVE_TO_OP_HEAD')">↑ Op Head</button>
                 <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'FINAL_APPROVE')">✓ Close</button>
                 <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩</button>`;
-            } else if (role === "OPERATION_HEAD") {
-              actionBtns = `
-                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'FINAL_APPROVE')">✓ Final Approve</button>
-                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('SHIFT_ACTUAL',${idx},'RETURN')">↩ Return</button>`;
             }
           }
 
@@ -7674,7 +8753,7 @@ export async function bootDashboardEngine() {
             d.Op_Head_By ? `OH: ${d.Op_Head_By}${d.Op_Head_Remark ? ` ("${d.Op_Head_Remark}")` : ""}` : "",
           ].filter(Boolean).join(" → ") || "--";
 
-          const canAct = st === targetStage || (role === "OPERATION_HEAD" && st !== "APPROVED_OPERATION_HEAD");
+          const canAct = canDoAction("A7") && (st === targetStage || role === "DATA_ADMIN");
           let actionBtns = `<button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')">View / Edit</button>`;
           if (canAct) {
             if (role === "SHIFT_SUPERVISOR") {
@@ -7690,14 +8769,10 @@ export async function bootDashboardEngine() {
                 <button class="btn-edit" onclick="openEdit4MModal('${escHtml(d.Entry_ID)}')" title="Edit MF 4M Root Cause, Escalation & Recoverability then escalate">✎ Edit 4M</button>
                 <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'APPROVE_ESCALATE')">✓ Escalate PH</button>
                 <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
-            } else if (role === "PLANT_HEAD") {
+            } else if (role === "PLANT_HEAD" || role === "DATA_ADMIN" || role === "PRODUCTION_PLANNER") {
               actionBtns = `
                 <button class="btn-xs" style="background:var(--blue);color:#fff;border-color:var(--blue);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'APPROVE_TO_OP_HEAD')">↑ Op Head</button>
                 <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'FINAL_APPROVE')">✓ Close</button>
-                <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
-            } else if (role === "OPERATION_HEAD") {
-              actionBtns = `
-                <button class="btn-xs" style="background:var(--green);color:#fff;border-color:var(--green);" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'FINAL_APPROVE')">✓ Final Approve</button>
                 <button class="btn-xs" style="margin-left:3px;" onclick="submitWorkflowAction('DEVIATION_4M',${idx},'RETURN')">↩</button>`;
             }
           }
@@ -7710,7 +8785,7 @@ export async function bootDashboardEngine() {
             <td class="wrap-cell">${escHtml(d["Action Taken"])}</td>
             <td class="center"><span class="${d.Recoverable === "Yes" ? "rec-yes" : "rec-no"}">${escHtml(d.Recoverable || "Yes")}</span></td>
             <td class="center">${d.Escalation && d.Escalation !== "None" ? `<span class="esc-badge">${escHtml(d.Escalation)}</span>` : `<span class="esc-none">None</span>`}</td>
-            <td class="center">${wfStatusBadgeHtml(st)}</td>
+            <td class="center">${wfStatusBadgeHtml(st)}${format4MOverdueSubline(d)}</td>
             <td class="wrap-cell" style="font-size:9.5px;">${escHtml(trail)}</td>
             <td>${canAct ? `<input type="text" class="inline-txt-inp" id="wf-4m-rem-${idx}" placeholder="Remark / recoverability..." />` : "--"}</td>
             <td class="center" style="white-space:nowrap;">${actionBtns}</td>
@@ -7827,7 +8902,7 @@ export async function bootDashboardEngine() {
   }
 
   async function loadUsersDirectory() {
-    if (!CURRENT_USER || !["OPERATION_HEAD", "PLANT_HEAD"].includes(CURRENT_USER.role)) return;
+    if (!canDoAction("A10")) return;
     try {
       const res = await apiFetch("/api/users");
       const j = await res.json().catch(() => ({ ok: false }));
@@ -7878,8 +8953,16 @@ export async function bootDashboardEngine() {
     const assigned_shift = getVal("usr-new-shift");
     const password = getVal("usr-new-pass");
 
-    if (!username || !full_name || password.length < 6) {
-      setRoleBanner("usr-status-msg", "err", "Enter username, full name, and a password of at least 6 characters.");
+    if (!username || !full_name) {
+      setRoleBanner("usr-status-msg", "err", "Enter username and full name.");
+      return;
+    }
+    if (AUTH_PASSWORD_REQUIRED && password.length < 6) {
+      setRoleBanner("usr-status-msg", "err", "Enter a password of at least 6 characters.");
+      return;
+    }
+    if (!AUTH_PASSWORD_REQUIRED && password && password.length < 6) {
+      setRoleBanner("usr-status-msg", "err", "Password must be at least 6 characters if provided.");
       return;
     }
 
@@ -8002,19 +9085,49 @@ export async function bootDashboardEngine() {
     const badgeEl = document.getElementById("hdr-role-badge");
     if (badgeEl) badgeEl.textContent = String(user.role_label || "USER").toUpperCase();
 
-    // Strict Team Leader mode: hide all executive chrome & rollup, show ONLY Shift Entry + 4M Issues
-    document.body.classList.toggle("tl-only-mode", isTL);
+    // Hide executive-only top chrome only for roles with no V1/V2 access
+    const hasExec = getViewAccess(user, "daily-exec") !== "N";
+    document.body.classList.toggle("tl-only-mode", !hasExec);
     const rollupPnl = document.getElementById("pnl-tl-rollup");
     if (rollupPnl) rollupPnl.style.display = isTL ? "none" : "block";
 
-    // Hide Input Folder button for Team Leader and Shift Supervisor
+    // Input Folder button strictly for Data Admin & Plant Head (full folder upload authority)
     const btnInput = document.getElementById("btn-top-input-folder");
-    if (btnInput) btnInput.style.display = (isTL || isSup) ? "none" : "";
+    const canBulkFolder = user.role === "DATA_ADMIN" || user.role === "PLANT_HEAD";
+    if (btnInput) btnInput.style.display = canBulkFolder ? "" : "none";
+    const dhBulkBtn = document.getElementById("dh-btn-bulk-folder");
+    if (dhBulkBtn) dhBulkBtn.style.display = canBulkFolder ? "" : "none";
+    const crmRunBtn = document.getElementById("btn-run-crm-rollover");
+    if (crmRunBtn) crmRunBtn.style.display = canDoAction("A2", user) ? "" : "none";
+    const calloutFab = document.getElementById("btn-callout-fab");
+    if (calloutFab) calloutFab.style.display = canDoAction("A8", user) ? "" : "none";
+    // PPT & Snapshot buttons visible ONLY to Data Admin & Plant Head
+    const allowExecExports = canExportExec(user);
+    document.querySelectorAll(".ppt-snap-ctrl").forEach((el) => {
+      const hEl = el as HTMLElement;
+      if (hEl.id === "btn-popout-png") {
+        hEl.style.display = allowExecExports && STATE.popoutCtx?.type === "CHART" ? "" : "none";
+      } else {
+        hEl.style.display = allowExecExports ? "" : "none";
+      }
+    });
 
-    // Show/hide nav tabs strictly per role
+    // Show/hide nav tabs strictly per W / R / No matrix, adding subtle R badge for read-only tabs
     document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
       const tabId = btn.getAttribute("data-tab") || "";
-      (btn as HTMLElement).style.display = allowedTabs.includes(tabId) ? "" : "none";
+      const access = getViewAccess(user, tabId);
+      const el = btn as HTMLElement;
+      el.style.display = access !== "N" ? "" : "none";
+      const oldTag = el.querySelector(".tab-ro-tag");
+      if (oldTag) oldTag.remove();
+      const showRoTag = access === "R" && !(tabId === "data-hub" && user.role === "PRODUCTION_COORDINATOR");
+      if (showRoTag) {
+        const tag = document.createElement("span");
+        tag.className = "tab-ro-tag";
+        tag.textContent = "R";
+        tag.title = "Read-Only View";
+        el.appendChild(tag);
+      }
     });
 
     enforceRoleDefaultFilters(user);
@@ -8022,19 +9135,49 @@ export async function bootDashboardEngine() {
 
     // Navigate to role's primary workspace
     let defaultTab = "daily-exec";
-    if (isTL) defaultTab = "team-leader";
+    if (!hasExec) defaultTab = allowedTabs.includes("team-leader") ? "team-leader" : (allowedTabs[0] || "parts");
+    else if (user.role === "PRODUCTION_PLANNER") defaultTab = "data-hub";
     else if (isSup || user.role === "PRODUCTION_COORDINATOR" || user.role === "MF_MANAGER") defaultTab = "workflow";
     switchTab(defaultTab, null);
+  }
+
+  let AUTH_PASSWORD_REQUIRED = false;
+  let LOGIN_USERS_LIST: Array<{
+    username: string;
+    full_name: string;
+    role: string;
+    role_label: string;
+    assigned_mf: string;
+    assigned_shift: string;
+    requires_shift?: boolean;
+  }> = [];
+
+  function onLoginUserSelectChange() {
+    const sel = document.getElementById("login-user-select") as HTMLSelectElement | null;
+    const shiftWrap = document.getElementById("login-shift-wrap");
+    if (!sel || !shiftWrap) return;
+    const uname = sel.value || "";
+    const u = LOGIN_USERS_LIST.find((x) => x.username === uname);
+    const needsShift = Boolean(u?.requires_shift || u?.role === "TEAM_LEADER" || u?.role === "SHIFT_SUPERVISOR");
+    shiftWrap.style.display = needsShift ? "block" : "none";
   }
 
   async function initAuthGate(clearBanner = true) {
     try {
       const res = await fetch("/api/auth/status");
       const st = await res.json();
+      AUTH_PASSWORD_REQUIRED = Boolean(st.password_required);
+      LOGIN_USERS_LIST = Array.isArray(st.login_users) ? st.login_users : [];
+
       const formBoot = document.getElementById("form-auth-bootstrap");
       const formLogin = document.getElementById("form-auth-login");
       const subLbl = document.getElementById("auth-card-sub-lbl");
-      if (st.needs_setup) {
+      const selWrap = document.getElementById("login-user-select-wrap");
+      const unameWrap = document.getElementById("login-username-wrap");
+      const pwWrap = document.getElementById("login-password-wrap");
+      const shiftWrap = document.getElementById("login-shift-wrap");
+
+      if (st.needs_setup && AUTH_PASSWORD_REQUIRED) {
         if (formBoot) formBoot.style.display = "flex";
         if (formLogin) formLogin.style.display = "none";
         if (subLbl) subLbl.textContent = "First-Run Operation Head Setup — Initialize Plant Role Credentials";
@@ -8042,7 +9185,30 @@ export async function bootDashboardEngine() {
       } else {
         if (formBoot) formBoot.style.display = "none";
         if (formLogin) formLogin.style.display = "flex";
-        if (subLbl) subLbl.textContent = "Sign in with your assigned Mini Factory / Shift / Executive credentials";
+        if (AUTH_PASSWORD_REQUIRED) {
+          if (selWrap) selWrap.style.display = "none";
+          if (shiftWrap) shiftWrap.style.display = "none";
+          if (unameWrap) unameWrap.style.display = "block";
+          if (pwWrap) pwWrap.style.display = "block";
+          if (subLbl) subLbl.textContent = "Sign in with your assigned credentials";
+        } else {
+          if (selWrap) selWrap.style.display = "block";
+          if (unameWrap) unameWrap.style.display = "none";
+          if (pwWrap) pwWrap.style.display = "none";
+          if (subLbl) subLbl.textContent = "Select your user account to continue";
+          const sel = document.getElementById("login-user-select") as HTMLSelectElement | null;
+          if (sel) {
+            const prevVal = sel.value;
+            sel.innerHTML = LOGIN_USERS_LIST.map((u) => {
+              const scopeTxt = u.assigned_mf && u.assigned_mf !== "ALL" ? ` (${u.assigned_mf})` : "";
+              return `<option value="${escHtml(u.username)}">${escHtml(u.full_name)}${escHtml(scopeTxt)}</option>`;
+            }).join("");
+            if (prevVal && LOGIN_USERS_LIST.some((u) => u.username === prevVal)) {
+              sel.value = prevVal;
+            }
+          }
+          onLoginUserSelectChange();
+        }
       }
     } catch { /* ignore */ }
     if (clearBanner) showAuthOverlay("", false);
@@ -8082,18 +9248,35 @@ export async function bootDashboardEngine() {
 
   async function submitCredentialLogin(ev: Event) {
     ev.preventDefault();
-    const username = ((document.getElementById("login-username") as HTMLInputElement | null)?.value || "").trim();
-    const password = (document.getElementById("login-password") as HTMLInputElement | null)?.value || "";
-    if (!username || !password) {
-      showAuthOverlay("Please enter both username and password.", true);
-      return;
+    let username = "";
+    let password = "";
+    let shift: string | undefined;
+
+    if (AUTH_PASSWORD_REQUIRED) {
+      username = ((document.getElementById("login-username") as HTMLInputElement | null)?.value || "").trim();
+      password = (document.getElementById("login-password") as HTMLInputElement | null)?.value || "";
+      if (!username || !password) {
+        showAuthOverlay("Please enter both username and password.", true);
+        return;
+      }
+    } else {
+      username = ((document.getElementById("login-user-select") as HTMLSelectElement | null)?.value || "").trim();
+      if (!username) {
+        showAuthOverlay("Please select a user.", true);
+        return;
+      }
+      const u = LOGIN_USERS_LIST.find((x) => x.username === username);
+      if (u?.requires_shift || u?.role === "TEAM_LEADER" || u?.role === "SHIFT_SUPERVISOR") {
+        shift = (document.getElementById("login-shift-select") as HTMLSelectElement | null)?.value || "A";
+      }
     }
-    showAuthOverlay("Verifying credentials...", false);
+
+    showAuthOverlay("Signing in...", false);
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username, password, shift }),
       });
       const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (res.ok && j.ok && j.token && j.user) {
@@ -8103,11 +9286,11 @@ export async function bootDashboardEngine() {
         applyRoleAccessUI(j.user);
         hideAuthOverlay();
         await loadAllDataFromServer();
-        if (["OPERATION_HEAD", "PLANT_HEAD"].includes(j.user.role)) {
+        if (canDoAction("A10", j.user)) {
           await loadUsersDirectory();
         }
       } else {
-        showAuthOverlay(j.error || "Invalid username or password.", true);
+        showAuthOverlay(j.error || "Sign in failed.", true);
       }
     } catch {
       showAuthOverlay("Network error while signing in.", true);
@@ -8128,12 +9311,13 @@ export async function bootDashboardEngine() {
     document.body.classList.remove("tl-only-mode");
     const pill = document.getElementById("user-identity-pill");
     if (pill) pill.style.display = "none";
-    showAuthOverlay("Signed out. Enter credentials to switch user.", false);
+    showAuthOverlay("Signed out. Select a user to sign in.", false);
     await initAuthGate(false);
   }
 
   Object.assign(window, {
     toggleBootDirPassBox,
+    onLoginUserSelectChange,
     submitFirstRunBootstrap,
     submitCredentialLogin,
     signOutCurrentUser,
@@ -8151,6 +9335,8 @@ export async function bootDashboardEngine() {
     resetUserPasswordFromRow,
     toggleUserActiveFromRow,
     onTopDateChange,
+    onDateRangeChange,
+    setDateRangePreset,
     onFilterChange,
     onDbYearChange,
     onDbPeriodChange,
@@ -8174,22 +9360,31 @@ export async function bootDashboardEngine() {
     toggleTheme,
     resetFilters,
     switchTab,
+    toggleSidebar,
+    closeMobileSidebar,
     switchRMPMSubtab,
     setGraphSeries,
     setGraphUnit,
     drawProductionComboChart,
     renderAll,
     openTablePopout,
+    openChartPopout,
+    exportPopoutChartPng,
     closeTablePopout,
     openDateMaterialPopout,
     openMFProductPopout,
     onPopoutScopeFilterChange,
+    onPopoutGlobalFilterChange,
+    onPopoutDateChange,
+    onPopoutRangeChange,
+    onPopoutPreset,
     setPopoutUnit,
     filterPopoutTable,
     exportTableCSV,
     setPartStatusFilter,
     onPartDeltaSortChange,
     onPartTopNChange,
+    set4MStatusFilter,
     openProductOpen4MHistoryPopout,
     togglePartsColPicker,
     togglePartColVis,
@@ -8245,9 +9440,856 @@ export async function bootDashboardEngine() {
     fillTLActualsFromPlan,
     renderTeamLeaderTab,
     saveTeamLeaderShiftActuals,
+    setDataHubCategory,
+    selectDataHubDataset,
+    loadDataHubCatalog,
+    renderDataHubTable,
+    clearDataHubFilters,
+    addDataHubEmptyRow,
+    addDataHubQuickRow,
+    addDataHubDateCol,
+    onDataHubQuickPartChange,
+    updateDataHubCell,
+    deleteDataHubRow,
+    saveDataHubDataset,
+    downloadDataHubTemplate,
+    triggerDataHubUpload,
+    handleDataHubFileUpload,
+    onDhPartSearchInput,
+    onDhPartSearchKeydown,
+    selectDhPartSuggestion,
+    closeDhPartSuggestions,
   });
 
+  // ============================================================================
+  // TAB 13: ROLE-BASED DATA ENTRY & EXCEL UPLOAD HUB
+  // ============================================================================
+  const DATA_HUB_STATE: {
+    category: "MASTER" | "MONTHLY" | "DAILY";
+    catalog: any;
+    activeId: string;
+    activeSheet: string;
+    dataset: any;
+    rows: any[];
+    dateCols: string[];
+    canEdit: boolean;
+    dirty: boolean;
+  } = {
+    category: "MASTER",
+    catalog: null,
+    activeId: "",
+    activeSheet: "",
+    dataset: null,
+    rows: [],
+    dateCols: [],
+    canEdit: false,
+    dirty: false,
+  };
+
+  function setDhStatus(type: "" | "ok" | "err" | "info", msg: string) {
+    const el = document.getElementById("dh-status-banner");
+    if (!el) return;
+    if (!msg) {
+      el.className = "role-status-banner";
+      el.textContent = "";
+      return;
+    }
+    el.className = `role-status-banner ${type || "info"}`;
+    el.innerHTML = msg;
+  }
+
+  function updateDhDirtyHint() {
+    const saveBtn = document.getElementById("dh-btn-save") as HTMLButtonElement | null;
+    if (saveBtn) {
+      saveBtn.textContent = DATA_HUB_STATE.dirty ? "Save Changes *" : "Save Changes";
+    }
+  }
+
+  async function loadDataHubCatalog(autoSelect = false) {
+    if (!CURRENT_USER) return;
+    try {
+      const chip = document.getElementById("dh-role-chip");
+      if (chip) {
+        const mfTxt = CURRENT_USER.assigned_mf && CURRENT_USER.assigned_mf !== "ALL" ? ` • ${CURRENT_USER.assigned_mf}` : "";
+        chip.textContent = `${CURRENT_USER.role_label}${mfTxt}`;
+      }
+      const bulkBtn = document.getElementById("dh-btn-bulk-folder");
+      if (bulkBtn) bulkBtn.style.display = (CURRENT_USER.role === "DATA_ADMIN" || CURRENT_USER.role === "PLANT_HEAD") ? "" : "none";
+
+      const res = await apiFetch(`/api/data-hub/catalog?period=${encodeURIComponent(STATE.periodYm)}`);
+      const j = await res.json();
+      if (!res.ok || !j.ok) {
+        setDhStatus("err", escHtml(j.error || "Unable to load Data Hub catalog."));
+        return;
+      }
+      DATA_HUB_STATE.catalog = j;
+      const list = Array.isArray(j.datasets) ? j.datasets : [];
+      const counts: Record<"MASTER" | "MONTHLY" | "DAILY", number> = {
+        MASTER: list.filter((d: any) => d.category === "MASTER").length,
+        MONTHLY: list.filter((d: any) => d.category === "MONTHLY").length,
+        DAILY: list.filter((d: any) => d.category === "DAILY").length,
+      };
+      const setCnt = (id: string, n: number) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(n);
+      };
+      setCnt("dh-cnt-master", counts.MASTER);
+      setCnt("dh-cnt-monthly", counts.MONTHLY);
+      setCnt("dh-cnt-daily", counts.DAILY);
+
+      // Hide category tabs completely if this role has 0 authorized datasets in them
+      document.querySelectorAll(".dh-cat-btn").forEach((b) => {
+        const catKey = (b.getAttribute("data-cat") || "") as "MASTER" | "MONTHLY" | "DAILY";
+        (b as HTMLElement).style.display = counts[catKey] > 0 ? "" : "none";
+      });
+
+      // Automatically pick the first category that has authorized datasets for this role
+      if (counts[DATA_HUB_STATE.category] === 0) {
+        const firstAvailable = (["MASTER", "MONTHLY", "DAILY"] as const).find((c) => counts[c] > 0);
+        if (firstAvailable) DATA_HUB_STATE.category = firstAvailable;
+      }
+
+      document.querySelectorAll(".dh-cat-btn").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-cat") === DATA_HUB_STATE.category);
+      });
+      const note = document.getElementById("dh-monthly-note");
+      if (note) note.style.display = (DATA_HUB_STATE.category === "MONTHLY" && counts.MONTHLY > 0) ? "block" : "none";
+
+      renderDataHubCatalogGrid();
+      const ws = document.getElementById("dh-workspace");
+      if (list.length === 0) {
+        if (ws) ws.style.display = "none";
+        return;
+      }
+      if (ws) ws.style.display = "";
+
+      if (autoSelect || !list.some((d: any) => d.id === DATA_HUB_STATE.activeId)) {
+        const catItems = list.filter((d: any) => d.category === DATA_HUB_STATE.category);
+        const preferred = catItems[0] || list[0];
+        if (preferred) {
+          await selectDataHubDataset(preferred.id);
+        }
+      }
+    } catch (e: any) {
+      setDhStatus("err", escHtml(e?.message || "Connection error while loading catalog."));
+    }
+  }
+
+  function setDataHubCategory(cat: "MASTER" | "MONTHLY" | "DAILY", btn: HTMLElement | null) {
+    const list = (DATA_HUB_STATE.catalog?.datasets || []).filter((d: any) => d.category === cat);
+    if (!list.length) return;
+    DATA_HUB_STATE.category = cat;
+    document.querySelectorAll(".dh-cat-btn").forEach((b) => b.classList.remove("active"));
+    if (btn) btn.classList.add("active");
+    const note = document.getElementById("dh-monthly-note");
+    if (note) note.style.display = cat === "MONTHLY" ? "block" : "none";
+    renderDataHubCatalogGrid();
+    selectDataHubDataset(list[0].id);
+  }
+
+  function renderDataHubCatalogGrid() {
+    const grid = document.getElementById("dh-dataset-grid");
+    if (!grid) return;
+    const list = (DATA_HUB_STATE.catalog?.datasets || []).filter((d: any) => d.category === DATA_HUB_STATE.category);
+    if (!list.length) {
+      grid.innerHTML = `<div style="font-size:11px;color:var(--text-muted);padding:8px;">No authorized datasets available for your role.</div>`;
+      return;
+    }
+    grid.innerHTML = list.map((d: any) => {
+      const isAct = d.id === DATA_HUB_STATE.activeId;
+      const safeId = String(d.id || "").replace(/'/g, "\\'");
+      const upd = d.modified ? String(d.modified).slice(0, 10) : "Not uploaded";
+      return `
+        <button type="button" class="dh-ds-card ${isAct ? "active" : ""}" onclick="selectDataHubDataset('${safeId}')">
+          <div class="dh-ds-top">
+            <span class="dh-ds-code">${escHtml(d.code)}</span>
+            <span class="dh-ds-perm edit">Authorized</span>
+          </div>
+          <div class="dh-ds-title">${escHtml(d.title)}</div>
+          <div class="dh-ds-file">${escHtml(d.fileName)}</div>
+          <div class="dh-ds-foot">
+            <span>${Number(d.rowCount || 0)} rows</span>
+            <span>${escHtml(upd)}</span>
+          </div>
+        </button>
+      `;
+    }).join("");
+  }
+
+  async function selectDataHubDataset(id: string, sheet?: string) {
+    DATA_HUB_STATE.activeId = id;
+    renderDataHubCatalogGrid();
+    setDhStatus("info", "Loading dataset...");
+    try {
+      const qs = `period=${encodeURIComponent(STATE.periodYm)}&id=${encodeURIComponent(id)}${sheet ? `&sheet=${encodeURIComponent(sheet)}` : ""}`;
+      const res = await apiFetch(`/api/data-hub/dataset?${qs}`);
+      const j = await res.json();
+      if (!res.ok || !j.ok) {
+        setDhStatus("err", escHtml(j.error || "Failed to load dataset."));
+        return;
+      }
+      DATA_HUB_STATE.dataset = j.dataset;
+      DATA_HUB_STATE.rows = Array.isArray(j.dataset.rows) ? j.dataset.rows.map((r: any) => ({ ...r })) : [];
+      DATA_HUB_STATE.activeSheet = j.dataset.activeSheet || "";
+      DATA_HUB_STATE.dateCols = Array.isArray(j.dataset.extraMeta?.dateCols) ? [...j.dataset.extraMeta.dateCols] : [];
+      DATA_HUB_STATE.canEdit = Boolean(j.canEdit);
+      DATA_HUB_STATE.dirty = false;
+      updateDhDirtyHint();
+
+      const codeEl = document.getElementById("dh-ws-code");
+      if (codeEl) codeEl.textContent = j.dataset.code || "--";
+      const titleEl = document.getElementById("dh-ws-title");
+      if (titleEl) titleEl.textContent = `${j.dataset.title} — ${j.dataset.fileName}`;
+      const metaEl = document.getElementById("dh-ws-meta");
+      if (metaEl) metaEl.textContent = `${j.dataset.frequencyLabel} • Period: ${formatYMDisplay(STATE.periodYm)}${j.dataset.editableMonthlyNote ? " • Editable anytime" : ""}`;
+      const accEl = document.getElementById("dh-ws-access");
+      if (accEl) {
+        accEl.className = `dh-access-badge ${DATA_HUB_STATE.canEdit ? "edit" : "view"}`;
+        accEl.textContent = DATA_HUB_STATE.canEdit ? "Authorized: Edit & Upload" : "View Only (No Upload Rights)";
+      }
+
+      const uploadBtn = document.getElementById("dh-btn-upload") as HTMLButtonElement | null;
+      const addBtn = document.getElementById("dh-btn-add-row") as HTMLButtonElement | null;
+      const saveBtn = document.getElementById("dh-btn-save") as HTMLButtonElement | null;
+      if (uploadBtn) uploadBtn.disabled = !DATA_HUB_STATE.canEdit;
+      if (addBtn) addBtn.disabled = !DATA_HUB_STATE.canEdit;
+      if (saveBtn) saveBtn.disabled = !DATA_HUB_STATE.canEdit;
+
+      // Sheet tabs (CRM / RMPM)
+      const shWrap = document.getElementById("dh-sheet-tabs");
+      if (shWrap) {
+        const sheets = Array.isArray(j.dataset.sheetNames) ? j.dataset.sheetNames : [];
+        if (sheets.length > 1) {
+          shWrap.innerHTML = sheets.map((sn: string) => {
+            const safeSn = String(sn).replace(/'/g, "\\'");
+            return `<button type="button" class="dh-sheet-btn ${sn === DATA_HUB_STATE.activeSheet ? "active" : ""}" onclick="selectDataHubDataset('${String(id).replace(/'/g, "\\'")}', '${safeSn}')">${escHtml(sn)}</button>`;
+          }).join("");
+        } else {
+          shWrap.innerHTML = "";
+        }
+      }
+
+      const dateFilter = document.getElementById("dh-date-filter") as HTMLInputElement | null;
+      const hasDateField = ["calendar", "prod_plan", "mb51"].includes(id);
+      if (dateFilter) {
+        dateFilter.style.display = hasDateField ? "" : "none";
+        dateFilter.value = "";
+      }
+      const searchInp = document.getElementById("dh-search-inp") as HTMLInputElement | null;
+      if (searchInp) searchInp.value = "";
+      const clrBtn = document.getElementById("dh-btn-clear-filter");
+      if (clrBtn) clrBtn.style.display = hasDateField ? "" : "none";
+
+      renderDataHubQuickAdd();
+      renderDataHubTable();
+      setDhStatus("", "");
+    } catch (e: any) {
+      setDhStatus("err", escHtml(e?.message || "Failed to load dataset."));
+    }
+  }
+
+  function buildDhPartSearchWidget(labelText: string): string {
+    return `
+      <div style="grid-column:span 2;">
+        <div class="dh-part-ac-row">
+          <label style="margin:0;">${escHtml(labelText)}</label>
+          <span class="dh-part-match-pill" id="dh-qa-match-pill" style="display:none;"></span>
+        </div>
+        <div class="dh-part-ac">
+          <input type="hidden" id="dh-qa-part" value="" />
+          <input
+            type="text"
+            id="dh-qa-part-search"
+            class="f-inp"
+            autocomplete="off"
+            placeholder="Type part number or name (e.g. 7006 or vacuum pump)..."
+            oninput="onDhPartSearchInput(this.value)"
+            onfocus="onDhPartSearchInput(this.value)"
+            onkeydown="onDhPartSearchKeydown(event)"
+          />
+          <div class="dh-part-ac-list" id="dh-qa-ac-list"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function findMatchingMasterParts(queryRaw: string): any[] {
+    const parts: any[] = Array.isArray(DATA_HUB_STATE.dataset?.masterParts) ? DATA_HUB_STATE.dataset.masterParts : [];
+    const q = String(queryRaw || "").trim().toLowerCase();
+    if (!q) return parts.slice(0, 25);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return parts
+      .filter((p) => {
+        const hay = `${p.part || ""} ${p.description || ""} ${p.mf || ""} ${p.line || ""}`.toLowerCase();
+        return tokens.every((tk) => hay.includes(tk));
+      })
+      .sort((a, b) => {
+        const aExact = String(a.part || "").toLowerCase() === q ? 0 : (String(a.part || "").toLowerCase().startsWith(q) ? 1 : 2);
+        const bExact = String(b.part || "").toLowerCase() === q ? 0 : (String(b.part || "").toLowerCase().startsWith(q) ? 1 : 2);
+        if (aExact !== bExact) return aExact - bExact;
+        return String(a.part || "").localeCompare(String(b.part || ""));
+      })
+      .slice(0, 25);
+  }
+
+  function applyDhMatchedPart(hit: any | null, updateInputText = false) {
+    const hid = document.getElementById("dh-qa-part") as HTMLInputElement | null;
+    const inp = document.getElementById("dh-qa-part-search") as HTMLInputElement | null;
+    const pill = document.getElementById("dh-qa-match-pill");
+    const setV = (id: string, v: string) => {
+      const el = document.getElementById(id) as HTMLInputElement | null;
+      if (el) el.value = v;
+    };
+    if (hid) hid.value = hit ? String(hit.part) : "";
+    if (updateInputText && inp && hit) {
+      inp.value = `${hit.part} — ${hit.description}`;
+    }
+    if (pill) {
+      if (hit) {
+        pill.style.display = "inline-flex";
+        pill.textContent = `Matched: ${hit.part}`;
+      } else {
+        pill.style.display = "none";
+        pill.textContent = "";
+      }
+    }
+    setV("dh-qa-mf", hit?.mf || "");
+    setV("dh-qa-line", hit?.line || "");
+    setV("dh-qa-desc", hit?.description || "");
+  }
+
+  function closeDhPartSuggestions() {
+    const listEl = document.getElementById("dh-qa-ac-list");
+    if (listEl) listEl.classList.remove("open");
+  }
+
+  function selectDhPartSuggestion(partCode: string) {
+    const parts: any[] = Array.isArray(DATA_HUB_STATE.dataset?.masterParts) ? DATA_HUB_STATE.dataset.masterParts : [];
+    const hit = parts.find((p) => String(p.part) === String(partCode));
+    if (hit) {
+      applyDhMatchedPart(hit, true);
+    }
+    closeDhPartSuggestions();
+  }
+
+  function onDhPartSearchInput(rawVal: string) {
+    const listEl = document.getElementById("dh-qa-ac-list");
+    if (!listEl) return;
+    const matches = findMatchingMasterParts(rawVal);
+    const q = String(rawVal || "").trim().toLowerCase();
+
+    // Auto-match silently if exact part number or exact description or single unambiguous match
+    const exactHit = matches.find(
+      (p) => String(p.part || "").toLowerCase() === q || String(p.description || "").toLowerCase() === q
+    );
+    if (exactHit) {
+      applyDhMatchedPart(exactHit, false);
+    } else if (q && matches.length === 1) {
+      applyDhMatchedPart(matches[0], false);
+    } else {
+      applyDhMatchedPart(null, false);
+    }
+
+    if (!matches.length) {
+      listEl.innerHTML = `<div class="dh-part-ac-empty">No matching part number or name found in Master.xlsx.</div>`;
+    } else {
+      listEl.innerHTML = matches.map((p, i) => {
+        const safeCode = String(p.part || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+        return `
+          <button type="button" class="dh-part-ac-item ${i === 0 ? "selected" : ""}" onmousedown="event.preventDefault(); selectDhPartSuggestion('${safeCode}')">
+            <span class="dh-part-ac-code">${escHtml(p.part)}</span>
+            <span class="dh-part-ac-desc">${escHtml(p.description)}</span>
+            <span class="dh-part-ac-mf">${escHtml(p.mf || "")}${p.line ? ` · ${escHtml(p.line)}` : ""}</span>
+          </button>
+        `;
+      }).join("");
+    }
+    listEl.classList.add("open");
+  }
+
+  function onDhPartSearchKeydown(ev: KeyboardEvent) {
+    if (ev.key === "Escape") {
+      closeDhPartSuggestions();
+      return;
+    }
+    if (ev.key === "Enter") {
+      const inp = document.getElementById("dh-qa-part-search") as HTMLInputElement | null;
+      const matches = findMatchingMasterParts(inp?.value || "");
+      if (matches.length > 0) {
+        ev.preventDefault();
+        applyDhMatchedPart(matches[0], true);
+        closeDhPartSuggestions();
+      }
+    }
+  }
+
+  function resolveDhQuickPart(): any | null {
+    const parts: any[] = Array.isArray(DATA_HUB_STATE.dataset?.masterParts) ? DATA_HUB_STATE.dataset.masterParts : [];
+    const hidVal = ((document.getElementById("dh-qa-part") as HTMLInputElement | null)?.value || "").trim();
+    if (hidVal) {
+      const hit = parts.find((p) => String(p.part) === hidVal);
+      if (hit) return hit;
+    }
+    const raw = ((document.getElementById("dh-qa-part-search") as HTMLInputElement | null)?.value || "").trim();
+    if (!raw) return null;
+    const matches = findMatchingMasterParts(raw);
+    if (matches.length >= 1) {
+      applyDhMatchedPart(matches[0], true);
+      return matches[0];
+    }
+    return null;
+  }
+
+  function renderDataHubQuickAdd() {
+    const box = document.getElementById("dh-quick-add");
+    if (!box) return;
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds || !DATA_HUB_STATE.canEdit) {
+      box.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+    const id = ds.id;
+    const defDate = STATE.selDate || `${STATE.periodYm}-01`;
+
+    if (id === "prod_plan") {
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="dh-qa-title">Quick Add Production Plan (Type Part # or Name — Linked to Master.xlsx)</div>
+        <div class="dh-qa-grid">
+          <div><label>Date</label><input type="date" id="dh-qa-date" class="f-inp" value="${escHtml(defDate)}" /></div>
+          ${buildDhPartSearchWidget("Part # or Name")}
+          <div><label>Mini Factory</label><input type="text" id="dh-qa-mf" class="f-inp" readonly placeholder="Auto" /></div>
+          <div><label>Line</label><input type="text" id="dh-qa-line" class="f-inp" readonly placeholder="Auto" /></div>
+          <div><label>Shift A</label><input type="number" id="dh-qa-a" class="f-inp" value="0" min="0" /></div>
+          <div><label>Shift B</label><input type="number" id="dh-qa-b" class="f-inp" value="0" min="0" /></div>
+          <div><label>Shift C</label><input type="number" id="dh-qa-c" class="f-inp" value="0" min="0" /></div>
+          <div><button type="button" class="dh-btn dh-btn-primary" style="width:100%;" onclick="addDataHubQuickRow()">+ Add Plan</button></div>
+        </div>
+      `;
+    } else if (id === "mb51") {
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="dh-qa-title">Quick Add MB51 Production Booking (Type Part # or Name — Linked to Master.xlsx)</div>
+        <div class="dh-qa-grid">
+          <div><label>Posting Date</label><input type="date" id="dh-qa-date" class="f-inp" value="${escHtml(defDate)}" /></div>
+          ${buildDhPartSearchWidget("Material # or Name")}
+          <div><label>Description</label><input type="text" id="dh-qa-desc" class="f-inp" readonly placeholder="Auto" /></div>
+          <div><label>Movement Type</label><select id="dh-qa-mvt" class="f-inp"><option value="101">101 (Receipt)</option><option value="102">102 (Reversal)</option></select></div>
+          <div><label>Quantity</label><input type="number" id="dh-qa-qty" class="f-inp" value="0" min="0" /></div>
+          <div><button type="button" class="dh-btn dh-btn-primary" style="width:100%;" onclick="addDataHubQuickRow()">+ Add Booking</button></div>
+        </div>
+      `;
+    } else if (id === "mb52") {
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="dh-qa-title">Quick Add MB52 Stock Row (Type Part # or Name)</div>
+        <div class="dh-qa-grid">
+          ${buildDhPartSearchWidget("Material # or Name")}
+          <div><label>Unrestricted</label><input type="number" id="dh-qa-unr" class="f-inp" value="0" /></div>
+          <div><label>In Quality Insp.</label><input type="number" id="dh-qa-qi" class="f-inp" value="0" /></div>
+          <div><label>Blocked</label><input type="number" id="dh-qa-blk" class="f-inp" value="0" /></div>
+          <div><button type="button" class="dh-btn dh-btn-primary" style="width:100%;" onclick="addDataHubQuickRow()">+ Add Stock</button></div>
+        </div>
+      `;
+    } else if (id === "demand" || id === "price") {
+      const planKey = ds.extraMeta?.planCol || "Dec Production plan";
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="dh-qa-title">Quick Add ${escHtml(ds.title)} (Type Part # or Name — Linked to Master.xlsx)</div>
+        <div class="dh-qa-grid">
+          ${buildDhPartSearchWidget("Part # or Name")}
+          <div><label>Product Name</label><input type="text" id="dh-qa-desc" class="f-inp" readonly placeholder="Auto" /></div>
+          ${id === "demand"
+            ? `<div><label>Mini Factory</label><input type="text" id="dh-qa-mf" class="f-inp" readonly placeholder="Auto" /></div>
+               <div><label>${escHtml(planKey)}</label><input type="number" id="dh-qa-plan" class="f-inp" value="0" /></div>
+               <div><label>Target 100%</label><input type="number" id="dh-qa-tgt" class="f-inp" value="0" /></div>`
+            : `<div><label>Sales Price / Unit (INR)</label><input type="number" id="dh-qa-price" class="f-inp" value="0" step="0.01" /></div>`}
+          <div><button type="button" class="dh-btn dh-btn-primary" style="width:100%;" onclick="addDataHubQuickRow()">+ Add Row</button></div>
+        </div>
+      `;
+    } else if (id === "mp_mf1" || id === "mp_mf2" || id === "mp_mf3" || id === "mp_mc") {
+      box.style.display = "block";
+      box.innerHTML = `
+        <div class="dh-qa-title">Add Employee or Attendance Date Column (Codes: 1, 2, 3 = Shift • A = Absent • WO = Weekly Off • L = Leave)</div>
+        <div class="dh-qa-grid">
+          <div><label>Emp. No.</label><input type="text" id="dh-qa-empno" class="f-inp" placeholder="E1099" /></div>
+          <div><label>Employee Name</label><input type="text" id="dh-qa-empname" class="f-inp" placeholder="Full name" /></div>
+          <div><label>Category</label><select id="dh-qa-empcat" class="f-inp"><option value="On-Roll">On-Roll</option><option value="Contract">Contract</option><option value="Trainee">Trainee</option><option value="Apprentice">Apprentice</option></select></div>
+          <div><button type="button" class="dh-btn dh-btn-primary" style="width:100%;" onclick="addDataHubQuickRow()">+ Add Employee</button></div>
+          <div><label>New Date Column</label><input type="date" id="dh-qa-newdate" class="f-inp" value="${escHtml(defDate)}" /></div>
+          <div><button type="button" class="dh-btn" style="width:100%;" onclick="addDataHubDateCol()">+ Add Date Col</button></div>
+        </div>
+      `;
+    } else {
+      box.style.display = "none";
+      box.innerHTML = "";
+    }
+  }
+
+  function onDataHubQuickPartChange() {
+    const matched = resolveDhQuickPart();
+    applyDhMatchedPart(matched, false);
+  }
+
+  function addDataHubDateCol() {
+    const inp = document.getElementById("dh-qa-newdate") as HTMLInputElement | null;
+    const d = (inp?.value || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      setDhStatus("err", "Select a valid date (YYYY-MM-DD) to add an attendance column.");
+      return;
+    }
+    if (DATA_HUB_STATE.dateCols.includes(d)) {
+      setDhStatus("info", `Date column ${d} already exists.`);
+      return;
+    }
+    DATA_HUB_STATE.dateCols.push(d);
+    DATA_HUB_STATE.dateCols.sort();
+    DATA_HUB_STATE.dataset.columns.push({
+      key: d,
+      label: d.slice(5),
+      type: "select",
+      options: ["", "1", "2", "3", "A", "WO", "L", "HD", "CO"],
+    });
+    DATA_HUB_STATE.rows.forEach((r) => { if (r[d] === undefined) r[d] = ""; });
+    DATA_HUB_STATE.dirty = true;
+    updateDhDirtyHint();
+    renderDataHubTable();
+    setDhStatus("ok", `Added date column ${d}. Click Save Changes to persist.`);
+  }
+
+  function addDataHubQuickRow() {
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds || !DATA_HUB_STATE.canEdit) return;
+    const getV = (id: string) => ((document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null)?.value || "").trim();
+    const id = ds.id;
+
+    if (id === "prod_plan") {
+      const hit = resolveDhQuickPart();
+      const date = getV("dh-qa-date");
+      if (!date || !hit) {
+        setDhStatus("err", "Please select Date and enter/match a valid Part # or Name from Master Data.");
+        return;
+      }
+      const a = Number(getV("dh-qa-a")) || 0;
+      const b = Number(getV("dh-qa-b")) || 0;
+      const c = Number(getV("dh-qa-c")) || 0;
+      DATA_HUB_STATE.rows.unshift({
+        date, part: hit.part, name: hit.description, mf: hit.mf, line: hit.line,
+        shift_a: a, shift_b: b, shift_c: c, plan_qty: a + b + c,
+      });
+    } else if (id === "mb51") {
+      const hit = resolveDhQuickPart();
+      const rawMat = getV("dh-qa-part-search");
+      const part = hit?.part || rawMat;
+      const date = getV("dh-qa-date");
+      if (!part || !date) {
+        setDhStatus("err", "Please select Posting Date and enter/match a Material # or Name.");
+        return;
+      }
+      DATA_HUB_STATE.rows.unshift({
+        "Posting Date": date,
+        Material: part,
+        "Material Description": hit?.description || getV("dh-qa-desc"),
+        "Movement type": getV("dh-qa-mvt") || "101",
+        "Quantity in UnE": Number(getV("dh-qa-qty")) || 0,
+      });
+    } else if (id === "mb52") {
+      const hit = resolveDhQuickPart();
+      const mat = hit?.part || getV("dh-qa-part-search");
+      if (!mat) { setDhStatus("err", "Enter or match a Material code or name."); return; }
+      DATA_HUB_STATE.rows.unshift({
+        Material: mat,
+        Unrestricted: Number(getV("dh-qa-unr")) || 0,
+        "In Quality Insp.": Number(getV("dh-qa-qi")) || 0,
+        Blocked: Number(getV("dh-qa-blk")) || 0,
+      });
+    } else if (id === "demand") {
+      const hit = resolveDhQuickPart();
+      if (!hit) { setDhStatus("err", "Enter/match a valid Part # or Name from Master Data."); return; }
+      const planKey = ds.extraMeta?.planCol || "Dec Production plan";
+      DATA_HUB_STATE.rows.unshift({
+        "Part #": hit.part, Products: hit.description, "Mini Factory": hit.mf,
+        [planKey]: Number(getV("dh-qa-plan")) || 0,
+        "Target 100%": Number(getV("dh-qa-tgt")) || 0,
+      });
+    } else if (id === "price") {
+      const hit = resolveDhQuickPart();
+      if (!hit) { setDhStatus("err", "Enter/match a valid Part # or Name from Master Data."); return; }
+      DATA_HUB_STATE.rows.unshift({
+        "Part #": hit.part, "Product name": hit.description,
+        "Sales price / Unit": Number(getV("dh-qa-price")) || 0,
+      });
+    } else if (id.startsWith("mp_")) {
+      const empNo = getV("dh-qa-empno");
+      const empName = getV("dh-qa-empname");
+      if (!empNo || !empName) { setDhStatus("err", "Enter both Emp. No. and Employee Name."); return; }
+      const row: Record<string, any> = {
+        "S.No": DATA_HUB_STATE.rows.length + 1,
+        "Emp. No.": empNo,
+        "Employee Name": empName,
+        Category: getV("dh-qa-empcat") || "On-Roll",
+      };
+      DATA_HUB_STATE.dateCols.forEach((d) => { row[d] = "1"; });
+      DATA_HUB_STATE.rows.push(row);
+    }
+
+    DATA_HUB_STATE.dirty = true;
+    updateDhDirtyHint();
+    renderDataHubTable();
+    setDhStatus("ok", "Row added to table. Click <strong>Save Changes</strong> to write to the database &amp; workbook.");
+  }
+
+  function addDataHubEmptyRow() {
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds || !DATA_HUB_STATE.canEdit) return;
+    const obj: Record<string, any> = {};
+    (ds.columns || []).forEach((c: any) => {
+      if (c.type === "number" || c.type === "readonly") obj[c.key] = c.key === "Sr. No" || c.key === "S.No" ? DATA_HUB_STATE.rows.length + 1 : 0;
+      else if (c.type === "date") obj[c.key] = STATE.selDate || `${STATE.periodYm}-01`;
+      else if (c.type === "select" && c.options?.length) obj[c.key] = c.options[0];
+      else obj[c.key] = "";
+    });
+    DATA_HUB_STATE.rows.unshift(obj);
+    DATA_HUB_STATE.dirty = true;
+    updateDhDirtyHint();
+    renderDataHubTable();
+  }
+
+  function updateDataHubCell(rowIdx: number, key: string, value: string) {
+    const row = DATA_HUB_STATE.rows[rowIdx];
+    const ds = DATA_HUB_STATE.dataset;
+    if (!row || !ds) return;
+    const col = (ds.columns || []).find((c: any) => c.key === key);
+    if (col?.type === "number") {
+      row[key] = value === "" ? 0 : Number(value);
+    } else {
+      row[key] = value;
+    }
+
+    // Auto-fill from Part Master when user selects/changes a part lookup field
+    if (col?.type === "part_lookup") {
+      const hit = (ds.masterParts || []).find((p: any) => p.part === value);
+      if (hit) {
+        if (ds.id === "prod_plan") { row.name = hit.description; row.mf = hit.mf; row.line = hit.line; }
+        if (ds.id === "demand") { row.Products = hit.description; row["Mini Factory"] = hit.mf; }
+        if (ds.id === "price") { row["Product name"] = hit.description; }
+        if (ds.id === "mb51") { row["Material Description"] = hit.description; }
+        if (ds.id === "crm") { row.Description = hit.description; }
+      }
+      renderDataHubTable();
+    }
+
+    if (ds.id === "prod_plan" && (key === "shift_a" || key === "shift_b" || key === "shift_c")) {
+      row.plan_qty = (Number(row.shift_a) || 0) + (Number(row.shift_b) || 0) + (Number(row.shift_c) || 0);
+      const totEl = document.getElementById(`dh-tot-${rowIdx}`);
+      if (totEl) totEl.textContent = String(row.plan_qty);
+    }
+
+    DATA_HUB_STATE.dirty = true;
+    updateDhDirtyHint();
+  }
+
+  function deleteDataHubRow(rowIdx: number) {
+    if (!DATA_HUB_STATE.canEdit) return;
+    DATA_HUB_STATE.rows.splice(rowIdx, 1);
+    DATA_HUB_STATE.dirty = true;
+    updateDhDirtyHint();
+    renderDataHubTable();
+  }
+
+  function clearDataHubFilters() {
+    const s = document.getElementById("dh-search-inp") as HTMLInputElement | null;
+    const d = document.getElementById("dh-date-filter") as HTMLInputElement | null;
+    if (s) s.value = "";
+    if (d) d.value = "";
+    renderDataHubTable();
+  }
+
+  function renderDataHubTable() {
+    const thead = document.getElementById("dh-thead");
+    const tbody = document.getElementById("dh-tbody");
+    const ftr = document.getElementById("dh-table-footer");
+    const ds = DATA_HUB_STATE.dataset;
+    if (!thead || !tbody || !ds) return;
+
+    const cols: any[] = ds.columns || [];
+    const canEdit = DATA_HUB_STATE.canEdit;
+    const q = ((document.getElementById("dh-search-inp") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const dtF = ((document.getElementById("dh-date-filter") as HTMLInputElement | null)?.value || "").trim();
+
+    thead.innerHTML = `<tr>
+      <th style="width:36px;">#</th>
+      ${cols.map((c) => `<th>${escHtml(c.label)}</th>`).join("")}
+      ${canEdit ? `<th style="width:52px;text-align:center;">Del</th>` : ""}
+    </tr>`;
+
+    const indexed = DATA_HUB_STATE.rows
+      .map((row, idx) => ({ row, idx }))
+      .filter(({ row }) => {
+        if (dtF) {
+          const dVal = String(row.date || row["Posting Date"] || row.Date || "");
+          if (dVal !== dtF) return false;
+        }
+        if (q) {
+          const hay = Object.values(row).map((v) => String(v ?? "")).join(" ").toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+    const capped = indexed.slice(0, 250);
+    if (!capped.length) {
+      tbody.innerHTML = `<tr><td colspan="${cols.length + (canEdit ? 2 : 1)}" style="text-align:center;padding:18px;color:var(--text-muted);">No rows found. Use <strong>+ Add Row</strong>, the quick-add form above, or upload an Excel file.</td></tr>`;
+    } else {
+      const partList: any[] = ds.masterParts || [];
+      tbody.innerHTML = capped.map(({ row, idx }, displayIdx) => {
+        const tds = cols.map((c) => {
+          const val = row[c.key] ?? "";
+          const safeKey = String(c.key).replace(/'/g, "\\'");
+          if (c.type === "readonly") {
+            return `<td class="dh-cell-num"><span class="dh-cell-ro" id="dh-tot-${idx}">${escHtml(String(val))}</span></td>`;
+          }
+          if (c.type === "select") {
+            const opts = (c.options || []).map((o: string) => `<option value="${escHtml(o)}" ${String(val) === String(o) ? "selected" : ""}>${escHtml(o || "--")}</option>`).join("");
+            return `<td><select class="dh-cell-inp" ${canEdit ? "" : "disabled"} onchange="updateDataHubCell(${idx}, '${safeKey}', this.value)">${opts}</select></td>`;
+          }
+          if (c.type === "part_lookup") {
+            const opts = [`<option value="">Select...</option>`, ...partList.map((p) => `<option value="${escHtml(p.part)}" ${String(val) === String(p.part) ? "selected" : ""}>${escHtml(p.part)}</option>`)].join("");
+            const hasCurrent = !val || partList.some((p) => String(p.part) === String(val));
+            return `<td><select class="dh-cell-inp" ${canEdit ? "" : "disabled"} onchange="updateDataHubCell(${idx}, '${safeKey}', this.value)">${!hasCurrent ? `<option value="${escHtml(String(val))}" selected>${escHtml(String(val))}</option>` : ""}${opts}</select></td>`;
+          }
+          const inpType = c.type === "number" ? "number" : (c.type === "date" ? "date" : "text");
+          const numCls = c.type === "number" ? "dh-cell-num" : "";
+          return `<td><input type="${inpType}" class="dh-cell-inp ${numCls}" value="${escHtml(String(val))}" ${canEdit ? "" : "disabled"} onchange="updateDataHubCell(${idx}, '${safeKey}', this.value)" /></td>`;
+        }).join("");
+        return `<tr>
+          <td style="text-align:center;color:var(--text-muted);font-size:10px;">${displayIdx + 1}</td>
+          ${tds}
+          ${canEdit ? `<td style="text-align:center;"><button type="button" class="dh-del-btn" onclick="deleteDataHubRow(${idx})" title="Delete row">✕</button></td>` : ""}
+        </tr>`;
+      }).join("");
+    }
+
+    if (ftr) {
+      ftr.innerHTML = `<span>Showing ${capped.length} of ${indexed.length} filtered row(s) (${DATA_HUB_STATE.rows.length} total)</span><span>${ds.frequencyLabel}${DATA_HUB_STATE.dirty ? " • Unsaved changes" : ""}</span>`;
+    }
+  }
+
+  async function saveDataHubDataset() {
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds || !DATA_HUB_STATE.canEdit) return;
+    setDhStatus("info", `Saving ${escHtml(ds.title)}...`);
+    try {
+      const res = await apiFetch("/api/data-hub/dataset/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          period: STATE.periodYm,
+          id: ds.id,
+          sheet: DATA_HUB_STATE.activeSheet || undefined,
+          dateCols: DATA_HUB_STATE.dateCols.length ? DATA_HUB_STATE.dateCols : undefined,
+          mode: "replace",
+          rows: DATA_HUB_STATE.rows,
+        }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || !j.ok) {
+        setDhStatus("err", escHtml(j.error || "Failed to save dataset."));
+        return;
+      }
+      DATA_HUB_STATE.dataset = j.dataset;
+      DATA_HUB_STATE.rows = Array.isArray(j.dataset.rows) ? j.dataset.rows.map((r: any) => ({ ...r })) : [];
+      DATA_HUB_STATE.dirty = false;
+      updateDhDirtyHint();
+      if (j.catalog) DATA_HUB_STATE.catalog = j.catalog;
+      renderDataHubCatalogGrid();
+      renderDataHubTable();
+      if (j.payload) {
+        DATA = j.payload;
+        DEV_LIST = DATA.deviations || [];
+        renderAll();
+      }
+      const rrNote = j.crm_rollover?.decision_note ? ` • CRM Auto-Rollover: ${escHtml(j.crm_rollover.decision_note)}` : "";
+      setDhStatus("ok", `✔ Saved ${j.saved_count} row(s) to <strong>${escHtml(ds.fileName)}</strong> and refreshed dashboard calculations.${rrNote}`);
+    } catch (e: any) {
+      setDhStatus("err", escHtml(e?.message || "Connection error while saving."));
+    }
+  }
+
+  async function downloadDataHubTemplate() {
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds) return;
+    try {
+      const res = await apiFetch(`/api/data-hub/template?period=${encodeURIComponent(STATE.periodYm)}&id=${encodeURIComponent(ds.id)}`);
+      if (!res.ok) {
+        setDhStatus("err", `Could not download template (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get("Content-Disposition") || "";
+      const fnMatch = disp.match(/filename="([^"]+)"/);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = fnMatch ? fnMatch[1] : `${ds.id}_Template.xlsx`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch (e: any) {
+      setDhStatus("err", escHtml(e?.message || "Template download failed."));
+    }
+  }
+
+  function triggerDataHubUpload() {
+    if (!DATA_HUB_STATE.canEdit) return;
+    const inp = document.getElementById("inp-dh-upload") as HTMLInputElement | null;
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
+  }
+
+  async function handleDataHubFileUpload(fileList: FileList | null) {
+    const ds = DATA_HUB_STATE.dataset;
+    if (!ds || !DATA_HUB_STATE.canEdit || !fileList || fileList.length === 0) return;
+    const file = fileList[0];
+    setDhStatus("info", `Uploading ${escHtml(file.name)} to ${escHtml(ds.title)}...`);
+    const fd = new FormData();
+    fd.append("period", STATE.periodYm);
+    fd.append("id", ds.id);
+    fd.append("file", file);
+    try {
+      const res = await apiFetch("/api/data-hub/upload", { method: "POST", body: fd });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || !j.ok) {
+        setDhStatus("err", escHtml(j.error || "Excel upload failed."));
+        return;
+      }
+      DATA_HUB_STATE.dataset = j.dataset;
+      DATA_HUB_STATE.rows = Array.isArray(j.dataset.rows) ? j.dataset.rows.map((r: any) => ({ ...r })) : [];
+      DATA_HUB_STATE.activeSheet = j.dataset.activeSheet || "";
+      DATA_HUB_STATE.dateCols = Array.isArray(j.dataset.extraMeta?.dateCols) ? [...j.dataset.extraMeta.dateCols] : [];
+      DATA_HUB_STATE.dirty = false;
+      updateDhDirtyHint();
+      if (j.catalog) DATA_HUB_STATE.catalog = j.catalog;
+      renderDataHubCatalogGrid();
+      renderDataHubQuickAdd();
+      renderDataHubTable();
+      if (j.payload) {
+        DATA = j.payload;
+        DEV_LIST = DATA.deviations || [];
+        renderAll();
+      }
+      const rrNote = j.crm_rollover?.decision_note ? ` • CRM Auto-Rollover: ${escHtml(j.crm_rollover.decision_note)}` : "";
+      setDhStatus("ok", `✔ Uploaded <strong>${escHtml(j.file_name)}</strong> (${DATA_HUB_STATE.rows.length} rows loaded) and refreshed dashboard.${rrNote}`);
+    } catch (e: any) {
+      setDhStatus("err", escHtml(e?.message || "Upload error."));
+    }
+  }
+
   document.addEventListener("click", (e: any) => {
+    if (!e.target?.closest?.(".dh-part-ac")) {
+      closeDhPartSuggestions();
+    }
     if (!STATE.redHighlighter) return;
     const tr = e.target.closest("tbody tr");
     if (tr && !e.target.closest("button") && !e.target.closest("input")) {
