@@ -7,6 +7,7 @@ import {
   getPeriodPaths,
   formatPeriodLabel,
   getDeviationsFromDb,
+  getTodayEscalationsFromDb,
   getCalloutsFromDb,
   getManpowerActionsMap,
   getDailyPlanEntriesFromDb,
@@ -317,7 +318,8 @@ export function computeAndStoreCrmRollover(
   const calRecords = loadCalendarRecords(fCal).records;
   if (!calRecords.length) return null;
 
-  const mb51RowsAll = loadMb51Records(fMb51);
+  const tzCfg = loadTzConfigFromCalendar(fCal);
+  const { records: mb51RowsAll } = loadMb51Records(fMb51, tzCfg);
   const validDates = Array.from(new Set(mb51RowsAll.map((m) => m.date).filter(Boolean))).sort();
   const todayIso = refDateIso || (validDates.length ? validDates[validDates.length - 1] : calRecords[0].date);
   const dateToWeek: Record<string, number> = {};
@@ -518,23 +520,325 @@ export function computeAndStoreCrmRollover(
 }
 
 // ============================================================================
-// CORE DATA LOADERS FOR MAIN.TXT ENGINE
+// CORE DATA LOADERS FOR MAIN.TXT ENGINE (v40 SAP DE->IST & 07:30 SHIFT ENGINE)
 // ============================================================================
+const DEFAULT_SHIFT_DAY_START_MIN = 7 * 60 + 30; // 07:30 IST = 450 minutes
+const DEFAULT_CET_TO_IST_MIN = 4 * 60 + 30;      // Winter CET (UTC+1) -> IST (UTC+5:30) = +4:30
+const DEFAULT_CEST_TO_IST_MIN = 3 * 60 + 30;     // Summer CEST (UTC+2) -> IST (UTC+5:30) = +3:30
+
+interface TzRule {
+  start: string; // YYYY-MM-DD
+  end: string;   // YYYY-MM-DD
+  offset_min: number;
+  label: string;
+}
+
+interface TzConfig {
+  rules: TzRule[];
+  source: string;
+  shift_day_start_min: number;
+}
+
+export interface TzInfoMeta {
+  used_time_shift: boolean;
+  tz_source: string;
+  shift_day_start: string;
+  total_rows: number;
+  shifted_rows: number;
+  shift_qty: { A: number; B: number; C: number };
+  cols: {
+    part: string;
+    mvt: string;
+    qty: string;
+    pstng_date: string;
+    entry_date: string;
+    time: string;
+  };
+}
+
+function isTzSheetName(sheetName: string): boolean {
+  const low = String(sheetName || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return ['tz_config', 'tz config', 'timezone', 'time_zone', 'time zone', 'dst', 'offset', 'germany'].some((k) =>
+    low.includes(k)
+  );
+}
+
+function parseSapDateValue(val: any): { y: number; m: number; d: number; iso: string } | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const y = val.getUTCFullYear();
+    const m = val.getUTCMonth() + 1;
+    const d = val.getUTCDate();
+    return { y, m, d, iso: `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` };
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (val >= 20000 && val <= 80000) {
+      const ms = Math.round((Math.floor(val) - 25569) * 86400 * 1000);
+      const dt = new Date(ms);
+      if (!Number.isNaN(dt.getTime())) {
+        const y = dt.getUTCFullYear();
+        const m = dt.getUTCMonth() + 1;
+        const d = dt.getUTCDate();
+        return { y, m, d, iso: `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` };
+      }
+    }
+    return null;
+  }
+  const s = String(val).trim();
+  if (!s || ['nan', 'none', 'nat', '-'].includes(s.toLowerCase())) return null;
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    const y = parseInt(isoMatch[1], 10);
+    const m = parseInt(isoMatch[2], 10);
+    const d = parseInt(isoMatch[3], 10);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return { y, m, d, iso: `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` };
+    }
+  }
+  const dmyMatch = s.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2,4})/);
+  if (dmyMatch) {
+    const d = parseInt(dmyMatch[1], 10);
+    const m = parseInt(dmyMatch[2], 10);
+    let y = parseInt(dmyMatch[3], 10);
+    if (y < 100) y += 2000;
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return { y, m, d, iso: `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` };
+    }
+  }
+  const fallbackIso = parseExcelDateToIso(s);
+  if (fallbackIso) {
+    const [y, m, d] = fallbackIso.split('-').map((n) => parseInt(n, 10));
+    if (y && m && d) return { y, m, d, iso: fallbackIso };
+  }
+  return null;
+}
+
+function parseSapTimeToSeconds(val: any): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.getUTCHours() * 3600 + val.getUTCMinutes() * 60 + val.getUTCSeconds();
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (val >= 0 && val < 1) {
+      return Math.round(val * 86400) % 86400;
+    }
+    if (val >= 1) {
+      const frac = val - Math.floor(val);
+      return Math.round(frac * 86400) % 86400;
+    }
+    return null;
+  }
+  const s = String(val).trim();
+  if (!s || ['nan', 'none', 'nat', '-'].includes(s.toLowerCase())) return null;
+  const hmMatch = s.match(/^(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?\s*(AM|PM)?$/i);
+  if (hmMatch) {
+    let hh = parseInt(hmMatch[1], 10);
+    const mi = parseInt(hmMatch[2], 10);
+    const ss = hmMatch[3] ? parseInt(hmMatch[3], 10) : 0;
+    const ampm = (hmMatch[4] || '').toUpperCase();
+    if (ampm === 'PM' && hh < 12) hh += 12;
+    else if (ampm === 'AM' && hh === 12) hh = 0;
+    if (hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59 && ss >= 0 && ss <= 59) {
+      return hh * 3600 + mi * 60 + ss;
+    }
+  }
+  const dtMatch = s.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i);
+  if (dtMatch) {
+    let hh = parseInt(dtMatch[1], 10);
+    const mi = parseInt(dtMatch[2], 10);
+    const ss = dtMatch[3] ? parseInt(dtMatch[3], 10) : 0;
+    const ampm = (dtMatch[4] || '').toUpperCase();
+    if (ampm === 'PM' && hh < 12) hh += 12;
+    else if (ampm === 'AM' && hh === 12) hh = 0;
+    if (hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59 && ss >= 0 && ss <= 59) {
+      return hh * 3600 + mi * 60 + ss;
+    }
+  }
+  return null;
+}
+
+function parseOffsetToMinutes(val: any): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.getUTCHours() * 60 + val.getUTCMinutes();
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (val > 0 && val < 1) return Math.round(val * 1440);
+    if (Math.abs(val) <= 14) return Math.round(val * 60);
+    return Math.round(val);
+  }
+  const s = String(val).trim().toUpperCase().replace(/HRS?|H/g, '').trim();
+  if (!s || ['NAN', 'NONE', '-'].includes(s)) return null;
+  const colMatch = s.match(/^([+-]?)(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (colMatch) {
+    const sign = colMatch[1] === '-' ? -1 : 1;
+    return sign * (parseInt(colMatch[2], 10) * 60 + parseInt(colMatch[3], 10));
+  }
+  const fv = parseFloat(s.replace('+', ''));
+  if (Number.isFinite(fv)) {
+    return Math.abs(fv) <= 14 ? Math.round(fv * 60) : Math.round(fv);
+  }
+  return null;
+}
+
+function lastSundayOfMonth(year: number, month1Based: number): number {
+  const lastDayDate = new Date(Date.UTC(year, month1Based, 0));
+  const lastDay = lastDayDate.getUTCDate();
+  const dow = lastDayDate.getUTCDay(); // Sunday = 0
+  return lastDay - dow;
+}
+
+function euGermanyIsCest(y: number, m: number, d: number, secsOfDay: number): boolean {
+  const dstStartMs = Date.UTC(y, 2, lastSundayOfMonth(y, 3), 2, 0, 0);
+  const dstEndMs = Date.UTC(y, 9, lastSundayOfMonth(y, 10), 3, 0, 0);
+  const curMs = Date.UTC(y, m - 1, d, 0, 0, 0) + secsOfDay * 1000;
+  return curMs >= dstStartMs && curMs < dstEndMs;
+}
+
+function loadTzConfigFromCalendar(fCal: string | null): TzConfig {
+  const cfg: TzConfig = {
+    rules: [],
+    source: 'Auto Germany CET/CEST DST',
+    shift_day_start_min: DEFAULT_SHIFT_DAY_START_MIN,
+  };
+  if (!fCal || !fs.existsSync(fCal)) return cfg;
+  try {
+    const wb = XLSX.readFile(fCal);
+    const tzSheet = wb.SheetNames.find((s) => isTzSheetName(s));
+    if (!tzSheet) return cfg;
+
+    const aoa = sheetToAoa(wb.Sheets[tzSheet]);
+    if (!aoa.length) return cfg;
+
+    let headerIdx = 0;
+    let parsed = aoaToObjects(aoa, 0);
+    let cStart = findCol(parsed.headers, ['Start_Date', 'Start Date', 'From Date', 'From', 'Effective From']);
+    let cEnd = findCol(parsed.headers, ['End_Date', 'End Date', 'To Date', 'To', 'Effective To']);
+    if (!(cStart && cEnd)) {
+      for (let ri = 0; ri < Math.min(15, aoa.length); ri++) {
+        const vals = (aoa[ri] || []).map((v) => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase());
+        if (vals.some((x) => x.includes('start') || x.includes('from')) && vals.some((x) => x.includes('end') || x.includes('to'))) {
+          headerIdx = ri;
+          parsed = aoaToObjects(aoa, headerIdx);
+          break;
+        }
+      }
+      cStart = findCol(parsed.headers, ['Start_Date', 'Start Date', 'From Date', 'From', 'Effective From']);
+      cEnd = findCol(parsed.headers, ['End_Date', 'End Date', 'To Date', 'To', 'Effective To']);
+    }
+    if (!(cStart && cEnd)) return cfg;
+
+    const cOffHr = findCol(parsed.headers, ['Offset_Hours', 'Offset Hours', 'Diff_Hours', 'Diff Hours', 'Add_Hours', 'IST_Offset_Hours']);
+    const cOffHm = findCol(parsed.headers, ['Offset_HHMM', 'Offset HH:MM', 'Time_Diff', 'Time Diff', 'Offset', 'Difference']);
+    const cOffMin = findCol(parsed.headers, ['Offset_Minutes', 'Offset Minutes', 'Diff_Minutes']);
+    const cUtc = findCol(parsed.headers, ['SAP_UTC_Offset', 'Germany_UTC', 'UTC_Offset', 'Timezone']);
+    const cShStart = findCol(parsed.headers, ['Shift_A_Start', 'Shift A Start', 'Day_Start', 'Prod_Day_Start']);
+    const cSeason = findCol(parsed.headers, ['Season', 'Timezone', 'Label', 'Period']);
+
+    const rules: TzRule[] = [];
+    for (const r of parsed.rows) {
+      const sd = parseSapDateValue(r[cStart]);
+      const ed = parseSapDateValue(r[cEnd]);
+      if (!sd || !ed) continue;
+
+      let offMin: number | null = null;
+      if (cOffHr && r[cOffHr] !== undefined && r[cOffHr] !== '') offMin = parseOffsetToMinutes(r[cOffHr]);
+      if (offMin === null && cOffHm && r[cOffHm] !== undefined && r[cOffHm] !== '') offMin = parseOffsetToMinutes(r[cOffHm]);
+      if (offMin === null && cOffMin && r[cOffMin] !== undefined && r[cOffMin] !== '') offMin = parseOffsetToMinutes(r[cOffMin]);
+      if (offMin === null && cUtc && r[cUtc] !== undefined && r[cUtc] !== '') {
+        const sUtc = String(r[cUtc]).trim();
+        const mUtc = sUtc.match(/UTC\s*([+-]?\d+(?:\.\d+)?)/i);
+        const utcHrs = mUtc ? parseFloat(mUtc[1]) : parseFloat(sUtc);
+        if (Number.isFinite(utcHrs)) offMin = Math.round((5.5 - utcHrs) * 60);
+      }
+      if (offMin === null) continue;
+
+      if (cShStart && r[cShStart] !== undefined && r[cShStart] !== '') {
+        const shSecs = parseSapTimeToSeconds(r[cShStart]);
+        if (shSecs !== null) cfg.shift_day_start_min = Math.floor(shSecs / 60);
+      }
+
+      const absMin = Math.abs(offMin);
+      const sign = offMin < 0 ? '-' : '+';
+      rules.push({
+        start: sd.iso,
+        end: ed.iso,
+        offset_min: offMin,
+        label: cSeason ? cleanStr(r[cSeason]) : `${sign}${Math.floor(absMin / 60)}:${String(absMin % 60).padStart(2, '0')}`,
+      });
+    }
+
+    if (rules.length) {
+      cfg.rules = rules;
+      cfg.source = `Calendar (${tzSheet}: ${rules.length} rules)`;
+    }
+  } catch (e) {
+    console.warn('[TZ_CONFIG] Could not read TZ_Config from calendar:', e);
+  }
+  return cfg;
+}
+
+function getGermanyToIstOffsetMinutes(
+  y: number,
+  m: number,
+  d: number,
+  iso: string,
+  secsOfDay: number,
+  tzCfg?: TzConfig
+): number {
+  for (const rule of tzCfg?.rules || []) {
+    if (iso >= rule.start && iso <= rule.end) {
+      return rule.offset_min;
+    }
+  }
+  return euGermanyIsCest(y, m, d, secsOfDay) ? DEFAULT_CEST_TO_IST_MIN : DEFAULT_CET_TO_IST_MIN;
+}
+
+function classifyIstShift(istHour: number, istMin: number): 'A' | 'B' | 'C' {
+  const tMin = istHour * 60 + istMin;
+  if (tMin >= 450 && tMin < 960) return 'A'; // 07:30 - 15:59:59
+  if (tMin >= 960 || tMin < 30) return 'B';  // 16:00 - 00:29:59
+  return 'C';                                // 00:30 - 07:29:59
+}
+
 function loadCalendarRecords(fCal: string | null) {
   if (!fCal || !fs.existsSync(fCal)) {
     return { records: [] as Array<{ date: string; display: string; short_date: string; is_working: number; week_no: number; cum_work_days: number }>, totalWorkingDays: 25 };
   }
   const wb = XLSX.readFile(fCal);
-  const { headers, rows } = aoaToObjects(sheetToAoa(wb.Sheets[wb.SheetNames[0]]), 0);
-  const cDate = findCol(headers, ['Date', 'Calendar Date', 'Day']);
-  const cWork = findCol(headers, ['Is_Working', 'Working Day', 'Working', 'Status', 'Work']);
-  const cWeek = findCol(headers, ['Week no', 'Week No', 'Week', 'Week_No']);
+  const nonTzSheets = wb.SheetNames.filter((s) => !isTzSheetName(s));
+  const orderedSheets = [...nonTzSheets, ...wb.SheetNames.filter((s) => !nonTzSheets.includes(s))];
+  let chosenSheet = wb.SheetNames[0];
+  let chosenHeaders: string[] = [];
+  let chosenRows: Record<string, any>[] = [];
+
+  for (const sh of orderedSheets) {
+    const aoa = sheetToAoa(wb.Sheets[sh]);
+    if (!aoa.length) continue;
+    const obj = aoaToObjects(aoa, 0);
+    if (obj.rows.length && findCol(obj.headers, ['Date', 'Calendar Date', 'Day'])) {
+      chosenSheet = sh;
+      chosenHeaders = obj.headers;
+      chosenRows = obj.rows;
+      break;
+    }
+  }
+  if (!chosenRows.length && chosenSheet) {
+    const obj = aoaToObjects(sheetToAoa(wb.Sheets[chosenSheet]), 0);
+    chosenHeaders = obj.headers;
+    chosenRows = obj.rows;
+  }
+
+  const cDate = findCol(chosenHeaders, ['Date', 'Calendar Date', 'Day']);
+  const cWork = findCol(chosenHeaders, ['Is_Working', 'Working Day', 'Working', 'Status', 'Work']);
+  const cWeek = findCol(chosenHeaders, ['Week no', 'Week No', 'Week', 'Week_No']);
 
   if (!cDate) return { records: [], totalWorkingDays: 25 };
 
   const parsed: Array<{ date: string; is_working: number; week_no: number }> = [];
-  for (const r of rows) {
-    const dIso = parseExcelDateToIso(r[cDate]);
+  for (const r of chosenRows) {
+    const dParsed = parseSapDateValue(r[cDate]);
+    const dIso = dParsed ? dParsed.iso : parseExcelDateToIso(r[cDate]);
     if (!dIso) continue;
     let isW = 1;
     if (cWork) {
@@ -574,27 +878,128 @@ function loadCalendarRecords(fCal: string | null) {
   return { records, totalWorkingDays: cumWork > 0 ? cumWork : 25 };
 }
 
-function loadMb51Records(fMb51: string) {
-  const wb = XLSX.readFile(fMb51);
-  const { headers, rows } = aoaToObjects(sheetToAoa(wb.Sheets[wb.SheetNames[0]]), 0);
-  const cPart = findCol(headers, ['Material', 'Material Number', 'Part Number', 'Part #', 'Product Number'], true, 'Mb51.xlsx')!;
-  const cDesc = findCol(headers, ['Material Description', 'Description', 'Product Name']);
-  const cMvt = findCol(headers, ['Movement type', 'Movement Type', 'MvT', 'BWART'], true, 'Mb51.xlsx')!;
-  const cQty = findCol(headers, ['Quantity in UnE', 'Quantity', 'Qty in Un. of Entry', 'Qty'], true, 'Mb51.xlsx')!;
-  const cPdate = findCol(headers, ['Posting Date', 'Date', 'Entry Date', 'Doc. Date'], true, 'Mb51.xlsx')!;
+function loadMb51Records(fMb51: string, tzCfg?: TzConfig) {
+  const wb = XLSX.readFile(fMb51, { cellDates: true });
+  const aoa = sheetToAoa(wb.Sheets[wb.SheetNames[0]]);
+  let { headers, rows } = aoaToObjects(aoa, 0);
+  let cPart = findCol(headers, ['Material', 'Material Number', 'Part Number', 'Part #', 'Product Number']);
+  let cMvt = findCol(headers, ['MvT', 'Movement type', 'Movement Type', 'BWART']);
+  if (!(cPart && cMvt)) {
+    const smart = readExcelSmartHeader(fMb51, ['Material', 'MvT', 'Posting Date', 'Entered on', 'Qty']);
+    headers = smart.headers;
+    rows = smart.rows;
+  }
 
-  const result: Array<{ part: string; desc: string; mvt: number; qty: number; date: string }> = [];
+  cPart = findCol(headers, ['Material', 'Material Number', 'Part Number', 'Part #', 'Product Number'], true, 'Mb51.xlsx')!;
+  const cDesc = findCol(headers, ['Material Description', 'Description', 'Product Name']);
+  cMvt = findCol(headers, ['MvT', 'Movement type', 'Movement Type', 'BWART'], true, 'Mb51.xlsx')!;
+  const cQty = findCol(headers, ['Qty in unit of entry', 'Quantity in UnE', 'Qty in Un. of Entry', 'Quantity', 'Qty'], true, 'Mb51.xlsx')!;
+  const cPdate = findCol(headers, ['Posting Date', 'Pstng Date', 'Pstng Dat', 'Doc. Date', 'Date']);
+  const cEntOn = findCol(headers, ['Entered on', 'Entered On', 'Entry Date', 'Entry Dat', 'Created on', 'CPUDT']);
+  let cEntAt = findCol(headers, ['Entered at', 'Entered At', 'Time of Entry', 'Time of entry', 'Entry Time', 'Time', 'Created at', 'Posting Time', 'CPUTM', 'Uhrzeit']);
+
+  // Content-sniff fallback if SAP exported a custom header for time column
+  if (!cEntAt) {
+    const usedCols = new Set([cPart, cDesc, cMvt, cQty, cPdate, cEntOn].filter(Boolean));
+    for (const candCol of headers) {
+      if (usedCols.has(candCol)) continue;
+      const sampleVals = rows
+        .map((r) => r[candCol])
+        .filter((v) => v !== null && v !== undefined && v !== '')
+        .slice(0, 15);
+      if (!sampleVals.length) continue;
+      const timeHits = sampleVals.filter((sv) => {
+        if (sv instanceof Date && !Number.isNaN(sv.getTime())) {
+          return sv.getUTCFullYear() < 1910 || (sv.getUTCHours() !== 0 || sv.getUTCMinutes() !== 0 || sv.getUTCSeconds() !== 0);
+        }
+        return typeof sv === 'string' && /^\s*\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?\s*$/i.test(sv);
+      }).length;
+      if (timeHits >= Math.max(1, Math.floor(sampleVals.length / 2))) {
+        cEntAt = candCol;
+        break;
+      }
+    }
+  }
+
+  const dayStartMin = tzCfg?.shift_day_start_min ?? DEFAULT_SHIFT_DAY_START_MIN;
+  const tzMeta: TzInfoMeta = {
+    used_time_shift: false,
+    tz_source: tzCfg?.source || 'Auto Germany CET/CEST DST',
+    shift_day_start: `${String(Math.floor(dayStartMin / 60)).padStart(2, '0')}:${String(dayStartMin % 60).padStart(2, '0')}`,
+    total_rows: 0,
+    shifted_rows: 0,
+    shift_qty: { A: 0, B: 0, C: 0 },
+    cols: {
+      part: String(cPart || ''),
+      mvt: String(cMvt || ''),
+      qty: String(cQty || ''),
+      pstng_date: String(cPdate || ''),
+      entry_date: String(cEntOn || ''),
+      time: String(cEntAt || 'NOT FOUND'),
+    },
+  };
+
+  if (!cPdate && !cEntOn) {
+    throw new Error(`Missing Posting Date / Entered on column in Mb51.xlsx. Columns: ${headers.join(', ')}`);
+  }
+
+  const records: Array<{
+    part: string;
+    desc: string;
+    mvt: number;
+    qty: number;
+    date: string;
+    shift: '' | 'A' | 'B' | 'C';
+    ist_dt: string;
+    shifted: boolean;
+  }> = [];
+
+  let usedTimeCount = 0;
+  let shiftedCount = 0;
+
   for (const r of rows) {
     const part = cleanPartNo(r[cPart]);
     const mvt = Math.round(toFloat(r[cMvt]));
     if (!part || (mvt !== 101 && mvt !== 102)) continue;
     const rawQ = Math.abs(toFloat(r[cQty]));
     const qty = mvt === 102 ? -rawQ : rawQ;
-    const date = parseExcelDateToIso(r[cPdate]);
     const desc = cDesc ? cleanStr(r[cDesc]) : '';
-    result.push({ part, desc, mvt, qty, date });
+
+    const pDt = cPdate ? parseSapDateValue(r[cPdate]) : null;
+    const eDt = cEntOn ? parseSapDateValue(r[cEntOn]) : null;
+    const eSecs = cEntAt ? parseSapTimeToSeconds(r[cEntAt]) : null;
+
+    const baseSapDate = eDt || pDt;
+    if (!baseSapDate) {
+      records.push({ part, desc, mvt, qty, date: '', shift: '', ist_dt: '', shifted: false });
+      continue;
+    }
+
+    if (eSecs !== null) {
+      usedTimeCount++;
+      const offMin = getGermanyToIstOffsetMinutes(baseSapDate.y, baseSapDate.m, baseSapDate.d, baseSapDate.iso, eSecs, tzCfg);
+      const sapUtcMs = Date.UTC(baseSapDate.y, baseSapDate.m - 1, baseSapDate.d, 0, 0, 0) + eSecs * 1000;
+      const istMs = sapUtcMs + offMin * 60 * 1000;
+      const istDt = new Date(istMs);
+      const prodDt = new Date(istMs - dayStartMin * 60 * 1000);
+      const prodIso = `${prodDt.getUTCFullYear()}-${String(prodDt.getUTCMonth() + 1).padStart(2, '0')}-${String(prodDt.getUTCDate()).padStart(2, '0')}`;
+      const istStr = `${istDt.getUTCFullYear()}-${String(istDt.getUTCMonth() + 1).padStart(2, '0')}-${String(istDt.getUTCDate()).padStart(2, '0')} ${String(istDt.getUTCHours()).padStart(2, '0')}:${String(istDt.getUTCMinutes()).padStart(2, '0')}:${String(istDt.getUTCSeconds()).padStart(2, '0')}`;
+      const shLbl = classifyIstShift(istDt.getUTCHours(), istDt.getUTCMinutes());
+      const rawRefIso = (pDt || baseSapDate).iso;
+      const isShifted = prodIso !== rawRefIso;
+      if (isShifted) shiftedCount++;
+      tzMeta.shift_qty[shLbl] = Number((tzMeta.shift_qty[shLbl] + qty).toFixed(2));
+      records.push({ part, desc, mvt, qty, date: prodIso, shift: shLbl, ist_dt: istStr, shifted: isShifted });
+    } else {
+      const refIso = (pDt || baseSapDate).iso;
+      records.push({ part, desc, mvt, qty, date: refIso, shift: '', ist_dt: '', shifted: false });
+    }
   }
-  return result;
+
+  tzMeta.used_time_shift = usedTimeCount > 0;
+  tzMeta.total_rows = records.length;
+  tzMeta.shifted_rows = shiftedCount;
+  return { records, tzMeta };
 }
 
 function loadMb52PlantStock(periodDir: string): Record<string, number> {
@@ -668,9 +1073,10 @@ export function readAllProductionPlanSheets(filepath: string): ShiftPlanRow[] {
     const cTot = findCol(headers, ['Total', 'Production Plan', 'Plan', 'Plan Qty']);
     if (!cPart) continue;
 
-    const cShiftA = headers.find((col) => ['A', 'SHIFT A', 'SHIFT_A', 'S1', '1ST SHIFT'].includes(col.trim().toUpperCase())) || null;
-    const cShiftB = headers.find((col) => ['B', 'SHIFT B', 'SHIFT_B', 'S2', '2ND SHIFT'].includes(col.trim().toUpperCase())) || null;
-    const cShiftC = headers.find((col) => ['C', 'SHIFT C', 'SHIFT_C', 'S3', '3RD SHIFT'].includes(col.trim().toUpperCase())) || null;
+    const normHdr = (col: string) => col.replace(/[-_\s]+/g, ' ').trim().toUpperCase();
+    const cShiftA = headers.find((col) => ['A', 'SHIFT A', 'A SHIFT', 'SHIFT 1', '1ST SHIFT', 'S1', 'SHIFT A PLAN', 'PLAN A', 'SHIFT A QTY'].includes(normHdr(col))) || null;
+    const cShiftB = headers.find((col) => ['B', 'SHIFT B', 'B SHIFT', 'SHIFT 2', '2ND SHIFT', 'S2', 'SHIFT B PLAN', 'PLAN B', 'SHIFT B QTY'].includes(normHdr(col))) || null;
+    const cShiftC = headers.find((col) => ['C', 'SHIFT C', 'C SHIFT', 'SHIFT 3', '3RD SHIFT', 'S3', 'SHIFT C PLAN', 'PLAN C', 'SHIFT C QTY'].includes(normHdr(col))) || null;
 
     let lastDateIso = '';
     let lastMf = sheet.trim();
@@ -1739,6 +2145,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     const { records: calRecords, totalWorkingDays } = loadCalendarRecords(fCal);
     const fallbackDate = calRecords.length ? calRecords[0].date : `${safeYm}-01`;
     const deviations = getDeviationsFromDb(safeYm).filter((d) => isValidMf(d['Mini Factory']));
+    const todayEscalations = getTodayEscalationsFromDb(safeYm);
     const callouts = getCalloutsFromDb(safeYm);
     const manpowerPayload = buildManpowerPayload(safeYm, fallbackDate);
     const rmpmPayload = buildCriticalRmpmPayload(periodDir, [], fallbackDate);
@@ -1748,6 +2155,17 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
         period_label: formatPeriodLabel(safeYm),
         input_dir: periodDir,
         default_ref_date: fallbackDate,
+        default_today_date: fallbackDate,
+        plan_dates: calRecords.map((c) => c.date),
+        tz_info: {
+          used_time_shift: false,
+          tz_source: loadTzConfigFromCalendar(fCal).source,
+          shift_day_start: '07:30',
+          total_rows: 0,
+          shifted_rows: 0,
+          shift_qty: { A: 0, B: 0, C: 0 },
+          cols: { part: '', mvt: '', qty: '', pstng_date: '', entry_date: '', time: 'NOT FOUND' },
+        },
         server_today: getPlantTodayIso(),
         total_working_days: totalWorkingDays,
         minifactories: Array.from(new Set(mergedPlanRowsEarly.map((r) => r.mf).filter(isValidMf))).sort(),
@@ -1761,6 +2179,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       daily_events: [],
       daily_reconciliation: [],
       deviations,
+      today_escalations: todayEscalations,
       callouts,
       manpower_actions: getManpowerActionsMap(safeYm),
       planner_rows: mergedPlanRowsEarly,
@@ -1818,11 +2237,12 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     }
   }
 
-  // B. Calendar.xlsx
+  // B. Calendar.xlsx + optional TZ_Config sheet
   const { records: calRecords, totalWorkingDays } = loadCalendarRecords(fCal);
+  const tzCfg = loadTzConfigFromCalendar(fCal);
 
-  // C. MB51.xlsx
-  const mb51Rows = loadMb51Records(fMb51!);
+  // C. MB51.xlsx (with CET/CEST -> IST & 07:30 shift-day conversion)
+  const { records: mb51Rows, tzMeta } = loadMb51Records(fMb51!, tzCfg);
   const mb51DescMap: Record<string, string> = {};
   mb51Rows.forEach((m) => {
     if (m.desc && !(m.part in mb51DescMap)) {
@@ -1865,6 +2285,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
   const planRows = mergedPlanRowsEarly;
   const planPartMap: Record<string, { Mini_Factory: string; Product_Name: string; Line: string; Total_Plan_Sheet_Qty: number }> = {};
   const explicitDayPartMap: Record<string, number> = {};
+  const planShiftPartMap: Record<string, { a: number; b: number; c: number }> = {};
 
   for (const pr of planRows) {
     if (!(pr.part in planPartMap)) {
@@ -1883,11 +2304,30 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     if (pr.date) {
       const dk = `${pr.date}::${pr.part}`;
       explicitDayPartMap[dk] = (explicitDayPartMap[dk] || 0.0) + pr.plan_qty;
+      if (!planShiftPartMap[dk]) planShiftPartMap[dk] = { a: 0, b: 0, c: 0 };
+      planShiftPartMap[dk].a += Number(pr.shift_a || 0);
+      planShiftPartMap[dk].b += Number(pr.shift_b || 0);
+      planShiftPartMap[dk].c += Number(pr.shift_c || 0);
     }
   }
 
   const validMb51Dates = Array.from(new Set(mb51Rows.map((m) => m.date).filter(Boolean))).sort();
   const defaultRefDate = validMb51Dates.length ? validMb51Dates[validMb51Dates.length - 1] : (calRecords[0]?.date || `${safeYm}-01`);
+
+  // Compute v40 Today's Plan default date and combined plan_dates list
+  const validPlanDates = Array.from(new Set(planRows.map((pr) => pr.date).filter(Boolean))).sort();
+  const allPlanDatesList = Array.from(new Set([...calRecords.map((c) => c.date), ...validPlanDates])).sort();
+  const plantTodayIso = getPlantTodayIso();
+  let defaultTodayDate = defaultRefDate;
+  if (allPlanDatesList.includes(plantTodayIso)) {
+    defaultTodayDate = plantTodayIso;
+  } else if (validPlanDates.length > 0) {
+    const nextPlanAfterRef = validPlanDates.find((d) => d > defaultRefDate);
+    defaultTodayDate = nextPlanAfterRef || validPlanDates[validPlanDates.length - 1];
+  } else {
+    const nextCalAfterRef = allPlanDatesList.find((d) => d > defaultRefDate);
+    defaultTodayDate = nextCalAfterRef || allPlanDatesList[allPlanDatesList.length - 1] || defaultRefDate;
+  }
 
   // E2. CRM Weekly Rollover Payload (persisted in SQLite DB)
   const crmFull = buildCrmRolloverPayload(periodDir, calRecords, mb51Rows, masterMap, priceMap, defaultRefDate);
@@ -1975,12 +2415,17 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     validPartLookup[partNo] = pObj;
   }
 
-  // SAP MB51 day-level posted quantities (strictly separate from Team Leader shift entries)
+  // SAP MB51 day-level and shift-level posted quantities (strictly separate from Team Leader shift entries)
   const actualDayPartMap: Record<string, number> = {};
+  const actualShiftPartMap: Record<string, number> = {};
   mb51Rows.forEach((m) => {
     if (!m.date || !m.part) return;
     const dk = `${m.date}::${m.part}`;
     actualDayPartMap[dk] = (actualDayPartMap[dk] || 0.0) + m.qty;
+    if (m.shift === 'A' || m.shift === 'B' || m.shift === 'C') {
+      const sk = `${m.date}::${m.part}::${m.shift}`;
+      actualShiftPartMap[sk] = (actualShiftPartMap[sk] || 0.0) + m.qty;
+    }
     if (m.part in validPartLookup) {
       validPartLookup[m.part].daily_act[m.date] = Number(
         ((validPartLookup[m.part].daily_act[m.date] || 0) + m.qty).toFixed(2)
@@ -2091,6 +2536,10 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     const crmQ = Number(crmDailyPlanMap[dk] || 0.0);
     const sapQ = Number((actualDayPartMap[dk] || 0.0).toFixed(2));
     const tlQ = Number((tlDayPartMap[dk] || 0.0).toFixed(2));
+    const spShift = planShiftPartMap[dk] || { a: 0, b: 0, c: 0 };
+    const actA = Number((actualShiftPartMap[`${dk}::A`] || 0.0).toFixed(2));
+    const actB = Number((actualShiftPartMap[`${dk}::B`] || 0.0).toFixed(2));
+    const actC = Number((actualShiftPartMap[`${dk}::C`] || 0.0).toFixed(2));
     // Official actual: SAP MB51 posted quantity replaces TL actual produced quantity when posted
     const effectiveActQ = sapQ > 0 ? sapQ : tlQ;
     return {
@@ -2099,6 +2548,12 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       plan_q: Number(shQ.toFixed(2)),
       sheet_plan_q: Number(shQ.toFixed(2)),
       crm_plan_q: Number(crmQ.toFixed(2)),
+      shift_a: Number(spShift.a.toFixed(2)),
+      shift_b: Number(spShift.b.toFixed(2)),
+      shift_c: Number(spShift.c.toFixed(2)),
+      act_shift_a: actA,
+      act_shift_b: actB,
+      act_shift_c: actC,
       act_q: effectiveActQ,
       sap_mb51_q: sapQ,
       tl_day_q: tlQ,
@@ -2253,6 +2708,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
 
   const minifactories = Array.from(new Set(productCatalog.map((p) => p.mf).filter(isValidMf))).sort();
   const deviations = getDeviationsFromDb(safeYm).filter((d) => isValidMf(d['Mini Factory']));
+  const todayEscalations = getTodayEscalationsFromDb(safeYm);
   const callouts = getCalloutsFromDb(safeYm);
   const manpowerActions = getManpowerActionsMap(safeYm);
   const rmpmPayload = buildCriticalRmpmPayload(periodDir, mb51Rows, defaultRefDate);
@@ -2271,7 +2727,10 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
       period_label: formatPeriodLabel(safeYm),
       input_dir: periodDir,
       default_ref_date: defaultRefDate,
-      server_today: getPlantTodayIso(),
+      default_today_date: defaultTodayDate,
+      plan_dates: allPlanDatesList,
+      tz_info: tzMeta,
+      server_today: plantTodayIso,
       total_working_days: totalWorkingDays,
       minifactories,
       calendar: calRecords,
@@ -2284,6 +2743,7 @@ export function buildStrictData(periodYm = DEFAULT_PERIOD_YM) {
     daily_events: dailyPartEvents,
     daily_reconciliation: dailyReconciliation,
     deviations,
+    today_escalations: todayEscalations,
     callouts,
     manpower_actions: manpowerActions,
     planner_rows: planRows,
@@ -2350,6 +2810,7 @@ export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
       deviations: (full.deviations || []).filter(
         (d: any) => mfMatches(user.assigned_mf, d['Mini Factory']) && (!d.Shift || d.Shift === 'ALL' || shiftMatches(user.assigned_shift, d.Shift))
       ),
+      today_escalations: [],
       callouts: [],
       manpower_actions: {},
       planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
@@ -2408,6 +2869,7 @@ export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
       daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
       daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
       deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
+      today_escalations: (full.today_escalations || []).filter((e: any) => mfMatches(user.assigned_mf, e['Mini Factory'])),
       callouts: full.callouts || [],
       manpower_actions: full.manpower_actions || {},
       planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
@@ -2444,6 +2906,7 @@ export function buildScopedDataForUser(periodYm: string, user: SafeUser) {
       daily_events: (full.daily_events || []).filter((e: any) => scopedPartSet.has(e.part)),
       daily_reconciliation: (full.daily_reconciliation || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),
       deviations: (full.deviations || []).filter((d: any) => mfMatches(user.assigned_mf, d['Mini Factory'])),
+      today_escalations: (full.today_escalations || []).filter((e: any) => mfMatches(user.assigned_mf, e['Mini Factory'])),
       callouts: full.callouts || [],
       manpower_actions: full.manpower_actions || {},
       planner_rows: (full.planner_rows || []).filter((r: any) => mfMatches(user.assigned_mf, r.mf)),

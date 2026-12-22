@@ -116,10 +116,12 @@ const DASHBOARD_MARKUP = `
             <button type="button" class="tab-btn" data-tab="crm" onclick="switchTab('crm', this)">6. CRM Weekly Rollover</button>
             <button type="button" class="tab-btn" data-tab="manpower" onclick="switchTab('manpower', this)">7. Manpower &amp; Absenteeism</button>
             <button type="button" class="tab-btn" data-tab="missing-price" id="btn-tab-missing-price" onclick="switchTab('missing-price', this)">8. Missing Price Exception</button>
-            <button type="button" class="tab-btn" data-tab="team-leader" onclick="switchTab('team-leader', this)">9. Team Leader Shift Entry</button>
-            <button type="button" class="tab-btn" data-tab="workflow" id="btn-tab-workflow" onclick="switchTab('workflow', this)">10. Approval &amp; Escalation Hub</button>
-            <button type="button" class="tab-btn" data-tab="users" id="btn-tab-users" onclick="switchTab('users', this)">11. Users &amp; Roles</button>
-            <button type="button" class="tab-btn" data-tab="data-hub" id="btn-tab-data-hub" onclick="switchTab('data-hub', this)">12. Data Entry &amp; Uploads</button>
+            <button type="button" class="tab-btn" data-tab="daily-report" id="btn-tab-daily-report" onclick="switchTab('daily-report', this)">9. Daily Report &amp; Morning Plan</button>
+            <button type="button" class="tab-btn" data-tab="shift-report" id="btn-tab-shift-report" onclick="switchTab('shift-report', this)">10. Shift Plan vs Actual</button>
+            <button type="button" class="tab-btn" data-tab="team-leader" onclick="switchTab('team-leader', this)">11. Team Leader Shift Entry</button>
+            <button type="button" class="tab-btn" data-tab="workflow" id="btn-tab-workflow" onclick="switchTab('workflow', this)">12. Approval &amp; Escalation Hub</button>
+            <button type="button" class="tab-btn" data-tab="users" id="btn-tab-users" onclick="switchTab('users', this)">13. Users &amp; Roles</button>
+            <button type="button" class="tab-btn" data-tab="data-hub" id="btn-tab-data-hub" onclick="switchTab('data-hub', this)">14. Data Entry &amp; Uploads</button>
           </nav>
         </div>
 
@@ -1231,7 +1233,252 @@ const DASHBOARD_MARKUP = `
       </div>
     </div>
 
-    <!-- ================= TAB 9: TEAM LEADER SHIFT ENTRY VIEW ================= -->
+    <!-- ================= TAB 9 (v40): DAILY REPORT & MORNING MEETING PLAN ================= -->
+    <div id="view-daily-report" class="view-pane">
+      <div class="panel" id="pnl-daily-report">
+        <div class="panel-hdr">
+          <div class="panel-title">
+            <span class="dot" style="background:var(--blue);"></span>
+            <span>Daily Report &amp; Morning Meeting Plan</span>
+            <span class="badge-tag" id="dr-date-badge">--</span>
+          </div>
+          <div class="panel-tools">
+            <div class="dr-subnav">
+              <button type="button" class="dr-subnav-btn active" id="btn-dr-sub-yday" onclick="setDailyReportSubView('YESTERDAY')">Yesterday Recap</button>
+              <button type="button" class="dr-subnav-btn" id="btn-dr-sub-today" onclick="setDailyReportSubView('TODAY')">Today's Plan &amp; Escalations</button>
+            </div>
+            <button type="button" class="btn-xs" id="btn-dr-present" onclick="toggleDailyReportPresentMode()">🖥️ Present View</button>
+            <button type="button" class="btn-xs btn-ppt ppt-snap-ctrl" id="btn-dr-pptx" onclick="downloadDailyReportPPTX()">📊 Morning Meeting PPT</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <!-- Sub-view A: Yesterday Recap -->
+          <div id="dr-sec-yesterday">
+            <div class="dr-toolbar">
+              <div class="dr-toolbar-left">
+                <div class="seg-group">
+                  <button type="button" class="seg-btn active" id="btn-dr-val" onclick="setDailyReportUnit('VAL')">Value</button>
+                  <button type="button" class="seg-btn" id="btn-dr-qty" onclick="setDailyReportUnit('QTY')">Qty (Nos)</button>
+                </div>
+                <label class="dr-chk-lbl"><input type="checkbox" id="chk-dr-active" class="ro-keep-enabled" checked onchange="toggleDailyReportActiveOnly(this.checked)" /> Active Only</label>
+                <label class="dr-chk-lbl dr-neg-pill"><input type="checkbox" id="chk-dr-neg" class="ro-keep-enabled" onchange="toggleDailyReportNegOnly(this.checked)" /> Negative Only (&lt;0)</label>
+                <select id="sel-dr-4m-status" class="ctrl-sel ro-keep-enabled" onchange="renderDailyReportTab()">
+                  <option value="OPEN">Open / In Progress 4M</option>
+                  <option value="ALL">All 4M Statuses</option>
+                  <option value="CLOSED">Closed 4M Only</option>
+                </select>
+                <input type="search" id="inp-dr-search" class="ctrl-inp ro-keep-enabled" placeholder="Search MF, part, name, 4M..." oninput="renderDailyReportTab()" style="width:200px;" />
+              </div>
+              <div class="dr-toolbar-right">
+                <button type="button" class="btn-xs" onclick="expandCollapseDailyReport(true)">Expand All</button>
+                <button type="button" class="btn-xs" onclick="expandCollapseDailyReport(false)">Collapse All</button>
+                <button type="button" class="btn-xs" onclick="exportDailyReportCSV()">CSV Summary</button>
+                <button type="button" class="btn-xs" onclick="exportDailyReportDetailCSV()">CSV Product Detail</button>
+              </div>
+            </div>
+
+            <div class="dr-kpi-row" id="dr-kpi-row"></div>
+
+            <div class="dr-tbl-wrap">
+              <table class="data-grid dr-matrix-tbl" id="tbl-daily-report">
+                <thead>
+                  <tr>
+                    <th style="width:96px;">Date</th>
+                    <th style="width:140px;">MiniFactory</th>
+                    <th class="num">Day Plan</th>
+                    <th class="num">Day Actual</th>
+                    <th class="num">Day Delta</th>
+                    <th class="num">Day Ach%</th>
+                    <th class="num">MTD Plan</th>
+                    <th class="num">MTD Actual</th>
+                    <th class="num">MTD Delta</th>
+                    <th class="num">MTD Ach%</th>
+                    <th class="num">Open 4M</th>
+                  </tr>
+                </thead>
+                <tbody id="tb-daily-report"></tbody>
+                <tfoot id="tf-daily-report"></tfoot>
+              </table>
+            </div>
+          </div>
+
+          <!-- Sub-view B: Today's Production Plan & Morning Escalations -->
+          <div id="dr-sec-today" style="display:none;">
+            <div class="dr-toolbar">
+              <div class="dr-toolbar-left">
+                <span class="ctrl-lbl">Plan Date:</span>
+                <select id="sel-today-plan-date" class="ctrl-sel ro-keep-enabled" onchange="onTodayPlanDateChange(this.value)"></select>
+                <select id="sel-tp-esc-status" class="ctrl-sel ro-keep-enabled" onchange="renderTodayPlanSection()">
+                  <option value="OPEN">Open Escalations</option>
+                  <option value="ALL">All Statuses</option>
+                  <option value="CLOSED">Closed Only</option>
+                </select>
+                <input type="search" id="inp-tp-search" class="ctrl-inp ro-keep-enabled" placeholder="Search MF, part, issue..." oninput="renderTodayPlanSection()" style="width:190px;" />
+              </div>
+              <div class="dr-toolbar-right">
+                <button type="button" class="btn-save" id="btn-tp-add-esc" onclick="openNewTodayEscModal('MF','','','')">+ Add Morning Escalation</button>
+                <button type="button" class="btn-xs" onclick="exportTodayPlanCSV()">CSV Plan</button>
+                <button type="button" class="btn-xs" onclick="exportTodayEscCSV()">CSV Escalations</button>
+              </div>
+            </div>
+
+            <div class="dr-kpi-row" id="tp-kpi-row"></div>
+
+            <div style="margin-bottom:12px;">
+              <div class="dr-drill-sec-hdr">
+                <span>Today's MiniFactory Production Plan (Click row to drill into Shift A/B/C product plan)</span>
+                <span class="pill blue" id="tp-plan-count-badge">0 MF</span>
+              </div>
+              <div class="dr-tbl-wrap">
+                <table class="data-grid dr-matrix-tbl" id="tbl-today-plan">
+                  <thead>
+                    <tr>
+                      <th style="width:100px;">Plan Date</th>
+                      <th style="width:150px;">MiniFactory</th>
+                      <th class="num">Plan Value</th>
+                      <th class="num">Plan Qty</th>
+                      <th class="num">Shift A Qty</th>
+                      <th class="num">Shift B Qty</th>
+                      <th class="num">Shift C Qty</th>
+                      <th class="num">Products</th>
+                      <th class="num">Escalations</th>
+                      <th class="center">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tb-today-plan"></tbody>
+                  <tfoot id="tf-today-plan"></tfoot>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <div class="dr-drill-sec-hdr">
+                <span>Morning Meeting Escalations &amp; Management Intervention Queue</span>
+                <span class="pill red" id="tp-esc-count-badge">0 Escalations</span>
+              </div>
+              <div class="dr-tbl-wrap">
+                <table class="data-grid" id="tbl-today-esc">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>MF</th>
+                      <th>Part / Scope</th>
+                      <th>Risk</th>
+                      <th>Priority</th>
+                      <th>Issue / Bottleneck</th>
+                      <th>Management Intervention</th>
+                      <th>Escalated To</th>
+                      <th>Owner</th>
+                      <th>Target Time</th>
+                      <th>Status</th>
+                      <th class="center">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tb-today-esc"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= TAB 10 (v40): SHIFT-LEVEL PLAN VS ACTUAL (A / B / C) ================= -->
+    <div id="view-shift-report" class="view-pane">
+      <div class="panel" id="pnl-shift-report">
+        <div class="panel-hdr">
+          <div class="panel-title">
+            <span class="dot" style="background:#0f766e;"></span>
+            <span>Shift Plan vs Actual (A / B / C — IST 07:30 Shift Day)</span>
+            <span class="badge-tag" id="sh-scope-badge">--</span>
+          </div>
+          <div class="panel-tools">
+            <span class="sh-tz-meta" id="sh-tz-meta">DE → IST Auto DST • Day starts 07:30 IST</span>
+            <button type="button" class="btn-xs" id="btn-sh-present" onclick="toggleShiftReportPresentMode()">🖥️ Present View</button>
+            <button type="button" class="btn-xs btn-ppt ppt-snap-ctrl" id="btn-sh-pptx" onclick="downloadShiftReportPPTX()">📊 Shift Report PPT</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="dr-toolbar">
+            <div class="dr-toolbar-left">
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btn-sh-day" onclick="setShiftReportMode('DAY')">Selected Day</button>
+                <button type="button" class="seg-btn" id="btn-sh-mtd" onclick="setShiftReportMode('MTD')">MTD</button>
+              </div>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btn-sh-qty" onclick="setShiftReportUnit('QTY')">Qty (Nos)</button>
+                <button type="button" class="seg-btn" id="btn-sh-val" onclick="setShiftReportUnit('VAL')">Value</button>
+              </div>
+              <div style="display:inline-flex;gap:4px;align-items:center;">
+                <button type="button" class="sh-pill-btn active" id="btn-sh-flt-ALL" onclick="setShiftFilter('ALL')">All Shifts</button>
+                <button type="button" class="sh-pill-btn" id="btn-sh-flt-A" onclick="setShiftFilter('A')">Shift A</button>
+                <button type="button" class="sh-pill-btn" id="btn-sh-flt-B" onclick="setShiftFilter('B')">Shift B</button>
+                <button type="button" class="sh-pill-btn" id="btn-sh-flt-C" onclick="setShiftFilter('C')">Shift C</button>
+              </div>
+              <label class="dr-chk-lbl"><input type="checkbox" id="chk-sh-active" class="ro-keep-enabled" checked onchange="toggleShiftReportActiveOnly(this.checked)" /> Active Only</label>
+              <label class="dr-chk-lbl dr-neg-pill"><input type="checkbox" id="chk-sh-neg" class="ro-keep-enabled" onchange="toggleShiftReportNegOnly(this.checked)" /> Negative Only (&lt;0)</label>
+              <input type="search" id="inp-sh-search" class="ctrl-inp ro-keep-enabled" placeholder="Search MF, part, name..." oninput="renderShiftReportTab()" style="width:180px;" />
+            </div>
+            <div class="dr-toolbar-right">
+              <button type="button" class="btn-xs" onclick="expandCollapseShiftReport(true)">Expand All</button>
+              <button type="button" class="btn-xs" onclick="expandCollapseShiftReport(false)">Collapse All</button>
+              <button type="button" class="btn-xs" onclick="exportShiftSummaryCSV()">CSV Summary</button>
+              <button type="button" class="btn-xs" onclick="exportShiftDetailCSV()">CSV Product Detail</button>
+            </div>
+          </div>
+
+          <div class="dr-kpi-row" id="sh-kpi-row"></div>
+
+          <div class="sh-two-col">
+            <div class="panel" style="margin:0;">
+              <div class="panel-hdr">
+                <div class="panel-title"><span class="dot" style="background:var(--blue);"></span><span>Plant Shift Contribution Summary</span></div>
+              </div>
+              <div class="panel-body dr-tbl-wrap">
+                <table class="data-grid">
+                  <thead>
+                    <tr>
+                      <th>Shift (IST)</th>
+                      <th class="num">Plan Val</th>
+                      <th class="num">Actual Val</th>
+                      <th class="num">Plan Qty</th>
+                      <th class="num">Actual Qty</th>
+                      <th class="num">Delta Qty</th>
+                      <th class="num">Ach%</th>
+                      <th class="num">Share%</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tb-sh-summary"></tbody>
+                  <tfoot id="tf-sh-summary"></tfoot>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel" style="margin:0;">
+              <div class="panel-hdr">
+                <div class="panel-title"><span class="dot" style="background:#0f766e;"></span><span>Shift Plan vs Actual Comparison</span></div>
+                <div class="panel-tools">
+                  <button type="button" class="btn-xs btn-graph-pop" onclick="openChartPopout('chart-shift-compare','Shift Plan vs Actual Comparison')">↗ Graph</button>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div id="chart-shift-compare" style="width:100%;min-height:220px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dr-tbl-wrap">
+            <table class="data-grid dr-matrix-tbl" id="tbl-shift-matrix">
+              <thead id="th-shift-matrix"></thead>
+              <tbody id="tb-shift-matrix"></tbody>
+              <tfoot id="tf-shift-matrix"></tfoot>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= TAB 11: TEAM LEADER SHIFT ENTRY VIEW ================= -->
     <div id="view-team-leader" class="view-pane">
       <div class="deu-toolbar">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1948,6 +2195,107 @@ const DASHBOARD_MARKUP = `
           <button class="btn-xs" onclick="close4MModal()">Cancel</button>
           <button class="btn-save" id="btn-save-4m-mfm" style="display:none;background:var(--blue);" onclick="save4MModal(true)">✓ Finalize &amp; Escalate to Plant Head</button>
           <button class="btn-save" id="btn-save-4m" onclick="save4MModal(false)">Save 4M Action</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TODAY'S MORNING ESCALATION MODAL (v40) -->
+  <div class="modal-backdrop" id="modal-today-esc" onclick="if(event.target===this) closeTodayEscModal()">
+    <div class="modal-card" style="max-width:680px;">
+      <div class="modal-hdr">
+        <span id="modal-tp-esc-title">Add / Edit Morning Meeting Escalation</span>
+        <button type="button" class="btn-xs" onclick="closeTodayEscModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="tp-esc-id" />
+        <input type="hidden" id="tp-esc-level" value="PART" />
+        <div id="tp-esc-err" class="role-status-banner"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+          <div>
+            <label class="f-lbl">Plan Date *</label>
+            <input type="date" id="tp-esc-date" class="f-inp" />
+          </div>
+          <div>
+            <label class="f-lbl">Mini Factory *</label>
+            <select id="tp-esc-mf" class="f-inp">
+              <option value="MF1">MF1</option>
+              <option value="MF2">MF2</option>
+              <option value="MF3">MF3</option>
+              <option value="Machining">Machining</option>
+            </select>
+          </div>
+          <div>
+            <label class="f-lbl">Risk Category</label>
+            <select id="tp-esc-risk" class="f-inp">
+              <option value="Material">Material</option>
+              <option value="Machine">Machine</option>
+              <option value="Man">Man</option>
+              <option value="Method">Method</option>
+              <option value="Quality">Quality</option>
+              <option value="Tooling">Tooling</option>
+              <option value="Logistics">Logistics</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 2fr;gap:8px;margin-bottom:8px;">
+          <div>
+            <label class="f-lbl">Product Number (or ALL)</label>
+            <input type="text" id="tp-esc-part" class="f-inp" placeholder="ALL" />
+          </div>
+          <div>
+            <label class="f-lbl">Product Name</label>
+            <input type="text" id="tp-esc-pname" class="f-inp" placeholder="MiniFactory Summary or Product Name" />
+          </div>
+        </div>
+        <div style="margin-bottom:8px;">
+          <label class="f-lbl">Issue / Bottleneck *</label>
+          <textarea id="tp-esc-issue" class="f-inp" rows="2" placeholder="Describe the bottleneck or risk impacting today's production plan..."></textarea>
+        </div>
+        <div style="margin-bottom:8px;">
+          <label class="f-lbl">Management Intervention Required</label>
+          <textarea id="tp-esc-intervention" class="f-inp" rows="2" placeholder="Decision, expediting, overtime, or support required..."></textarea>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+          <div>
+            <label class="f-lbl">Escalated To</label>
+            <input type="text" id="tp-esc-to" class="f-inp" placeholder="Plant Head / SCM / Maint" />
+          </div>
+          <div>
+            <label class="f-lbl">Action Owner</label>
+            <input type="text" id="tp-esc-owner" class="f-inp" placeholder="Responsible person" />
+          </div>
+          <div>
+            <label class="f-lbl">Target Time</label>
+            <input type="text" id="tp-esc-target" class="f-inp" placeholder="e.g. 11:30 IST" />
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div>
+            <label class="f-lbl">Priority</label>
+            <select id="tp-esc-priority" class="f-inp">
+              <option value="Critical">Critical</option>
+              <option value="High">High</option>
+              <option value="Medium">Medium</option>
+            </select>
+          </div>
+          <div>
+            <label class="f-lbl">Status</label>
+            <select id="tp-esc-status" class="f-inp">
+              <option value="Escalated">Escalated</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Mitigated">Mitigated</option>
+              <option value="Closed">Closed</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-ftr">
+        <button type="button" class="btn-del" id="btn-del-tp-esc" style="display:none;" onclick="deleteTodayEscModal()">🗑 Delete Escalation</button>
+        <div style="margin-left:auto;display:flex;gap:6px;">
+          <button type="button" class="btn-xs" onclick="closeTodayEscModal()">Cancel</button>
+          <button type="button" class="btn-save" onclick="saveTodayEscModal()">Save Escalation</button>
         </div>
       </div>
     </div>

@@ -303,6 +303,24 @@ function initPeriodSchema(periodDb: Database.Database) {
       remark TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS today_escalations (
+      esc_id TEXT PRIMARY KEY,
+      plan_date TEXT NOT NULL,
+      level TEXT NOT NULL,
+      mini_factory TEXT NOT NULL,
+      product_number TEXT NOT NULL,
+      product_name TEXT NOT NULL,
+      risk_category TEXT NOT NULL,
+      priority TEXT NOT NULL,
+      issue_bottleneck TEXT NOT NULL,
+      management_intervention TEXT NOT NULL,
+      escalated_to TEXT NOT NULL,
+      action_owner TEXT NOT NULL,
+      target_time TEXT NOT NULL,
+      status TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Safe schema migrations for existing per-month SQLite databases
@@ -826,6 +844,143 @@ export function deleteDeviationFromDb(entryId: string, periodYm = DEFAULT_PERIOD
   return { ok: true };
 }
 
+export interface TodayEscalationRecord {
+  Esc_ID: string;
+  Plan_Date: string;
+  Level: string;
+  'Mini Factory': string;
+  'Product Number': string;
+  'Product Name': string;
+  'Risk Category': string;
+  Priority: string;
+  'Issue / Bottleneck': string;
+  'Management Intervention': string;
+  'Escalated To': string;
+  'Action Owner': string;
+  'Target Time': string;
+  Status: string;
+  'Updated At': string;
+}
+
+export function getTodayEscalationsFromDb(periodYm = DEFAULT_PERIOD_YM): TodayEscalationRecord[] {
+  const pdb = getPeriodDb(periodYm);
+  const rows = pdb.prepare('SELECT * FROM today_escalations ORDER BY updated_at DESC').all() as any[];
+  return rows.map((r) => ({
+    Esc_ID: r.esc_id,
+    Plan_Date: r.plan_date,
+    Level: r.level,
+    'Mini Factory': r.mini_factory,
+    'Product Number': r.product_number,
+    'Product Name': r.product_name,
+    'Risk Category': r.risk_category,
+    Priority: r.priority,
+    'Issue / Bottleneck': r.issue_bottleneck,
+    'Management Intervention': r.management_intervention,
+    'Escalated To': r.escalated_to,
+    'Action Owner': r.action_owner,
+    'Target Time': r.target_time,
+    Status: r.status,
+    'Updated At': r.updated_at,
+  }));
+}
+
+export function saveTodayEscalationToDb(
+  entry: Record<string, any>,
+  periodYm = DEFAULT_PERIOD_YM,
+  actor?: { username: string; full_name: string; role: string }
+): { ok: boolean; error?: string; record?: TodayEscalationRecord } {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  const planDate = String(entry['Plan_Date'] || '').trim();
+  const miniFactory = String(entry['Mini Factory'] || '').trim();
+  const issueText = String(entry['Issue / Bottleneck'] || '').trim();
+  if (!planDate || !miniFactory) {
+    return { ok: false, error: 'Plan Date and Mini Factory are required.' };
+  }
+  if (!issueText) {
+    return { ok: false, error: 'Issue / Bottleneck description is required.' };
+  }
+  const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const escId = String(entry['Esc_ID'] || '').trim() || `TP_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const existing = pdb.prepare('SELECT * FROM today_escalations WHERE esc_id = ?').get(escId) as any;
+
+  const allowedPriorities = ['Critical', 'High', 'Medium'];
+  const allowedStatuses = ['Escalated', 'In Progress', 'Mitigated', 'Closed'];
+  const allowedRisks = ['Material', 'Machine', 'Man', 'Method', 'Quality', 'Tooling', 'Logistics', 'Other'];
+  const rawPriority = String(entry['Priority'] || 'High').trim();
+  const rawStatus = String(entry['Status'] || 'Escalated').trim();
+  const rawRisk = String(entry['Risk Category'] || 'Material').trim();
+
+  const rec: TodayEscalationRecord = {
+    Esc_ID: escId,
+    Plan_Date: planDate,
+    Level: String(entry['Level'] || 'PART').trim().toUpperCase() === 'MF' ? 'MF' : 'PART',
+    'Mini Factory': miniFactory,
+    'Product Number': String(entry['Product Number'] || 'ALL').trim() || 'ALL',
+    'Product Name': String(entry['Product Name'] || '').trim(),
+    'Risk Category': allowedRisks.includes(rawRisk) ? rawRisk : 'Other',
+    Priority: allowedPriorities.includes(rawPriority) ? rawPriority : 'High',
+    'Issue / Bottleneck': issueText,
+    'Management Intervention': String(entry['Management Intervention'] || '').trim(),
+    'Escalated To': String(entry['Escalated To'] || '').trim(),
+    'Action Owner': String(entry['Action Owner'] || '').trim(),
+    'Target Time': String(entry['Target Time'] || '').trim(),
+    Status: allowedStatuses.includes(rawStatus) ? rawStatus : 'Escalated',
+    'Updated At': nowStr,
+  };
+
+  pdb.prepare(`
+    INSERT OR REPLACE INTO today_escalations (
+      esc_id, plan_date, level, mini_factory, product_number, product_name,
+      risk_category, priority, issue_bottleneck, management_intervention,
+      escalated_to, action_owner, target_time, status, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    rec.Esc_ID,
+    rec.Plan_Date,
+    rec.Level,
+    rec['Mini Factory'],
+    rec['Product Number'],
+    rec['Product Name'],
+    rec['Risk Category'],
+    rec.Priority,
+    rec['Issue / Bottleneck'],
+    rec['Management Intervention'],
+    rec['Escalated To'],
+    rec['Action Owner'],
+    rec['Target Time'],
+    rec.Status,
+    rec['Updated At']
+  );
+
+  if (actor) {
+    recordWorkflowAudit(pdb, {
+      item_type: 'TODAY_ESCALATION',
+      item_key: rec.Esc_ID,
+      entry_date: rec.Plan_Date,
+      mf: rec['Mini Factory'],
+      shift: 'ALL',
+      part: rec['Product Number'],
+      from_status: existing?.status || 'NEW',
+      to_status: rec.Status,
+      action: existing ? 'UPDATED_TODAY_ESC' : 'CREATED_TODAY_ESC',
+      actor_username: actor.username,
+      actor_name: actor.full_name,
+      actor_role: actor.role,
+      remark: `${rec.Priority} [${rec['Risk Category']}]: ${rec['Issue / Bottleneck'].slice(0, 140)}`,
+    });
+  }
+
+  return { ok: true, record: rec };
+}
+
+export function deleteTodayEscalationFromDb(escId: string, periodYm = DEFAULT_PERIOD_YM) {
+  const safeYm = normalizePeriodYm(periodYm);
+  const pdb = getPeriodDb(safeYm);
+  pdb.prepare('DELETE FROM today_escalations WHERE esc_id = ?').run(String(escId || '').trim());
+  return { ok: true };
+}
+
 export function getCalloutsFromDb(periodYm = DEFAULT_PERIOD_YM) {
   const pdb = getPeriodDb(periodYm);
   return pdb.prepare('SELECT * FROM callouts ORDER BY created_at DESC').all() as Array<{
@@ -1119,7 +1274,7 @@ export function getShiftActualsFromDb(periodYm = DEFAULT_PERIOD_YM): ShiftActual
 function recordWorkflowAudit(
   pdb: Database.Database,
   ev: {
-    item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M';
+    item_type: 'SHIFT_ACTUAL' | 'DEVIATION_4M' | 'TODAY_ESCALATION';
     item_key: string;
     entry_date: string;
     mf: string;
@@ -1630,6 +1785,7 @@ export function getPeriodDbSummary(periodYm = DEFAULT_PERIOD_YM) {
   const devCnt = (pdb.prepare('SELECT COUNT(*) as c FROM deviations').get() as any)?.c || 0;
   const coCnt = (pdb.prepare('SELECT COUNT(*) as c FROM callouts').get() as any)?.c || 0;
   const mpCnt = (pdb.prepare('SELECT COUNT(*) as c FROM manpower_actions').get() as any)?.c || 0;
+  const escCnt = (pdb.prepare('SELECT COUNT(*) as c FROM today_escalations').get() as any)?.c || 0;
   const crmRow = pdb.prepare('SELECT row_count, ref_date, active_week, updated_at FROM crm_rollover_outputs WHERE id = ?').get('latest') as any;
   const snapRow = pdb.prepare('SELECT products_count, default_ref_date, updated_at FROM dashboard_snapshots WHERE id = ?').get('latest') as any;
 
@@ -1639,6 +1795,7 @@ export function getPeriodDbSummary(periodYm = DEFAULT_PERIOD_YM) {
     deviations_count: devCnt,
     callouts_count: coCnt,
     manpower_actions_count: mpCnt,
+    today_escalations_count: escCnt,
     crm_rollover: crmRow
       ? { stored: true, row_count: crmRow.row_count, ref_date: crmRow.ref_date, active_week: crmRow.active_week, updated_at: crmRow.updated_at }
       : { stored: false, row_count: 0, ref_date: '', active_week: 0, updated_at: '' },

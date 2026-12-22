@@ -19,6 +19,9 @@ import {
   getDeviationsFromDb,
   saveDeviationToDb,
   deleteDeviationFromDb,
+  getTodayEscalationsFromDb,
+  saveTodayEscalationToDb,
+  deleteTodayEscalationFromDb,
   saveCalloutToDb,
   deleteCalloutFromDb,
   saveManpowerActionToDb,
@@ -446,6 +449,75 @@ async function startServer() {
         res.json({ ...result, deviations: payload.deviations, payload });
       } catch (e: any) {
         res.status(500).json({ ok: false, error: e?.message || 'Error deleting 4M entry' });
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 2A. Today's Production Plan Escalations CRUD (v40 Morning Meeting Queue)
+  // ==========================================================================
+  app.post(
+    '/api/save_today_esc',
+    requireAuth,
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD', 'PRODUCTION_COORDINATOR', 'MF_MANAGER', 'SHIFT_SUPERVISOR']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const entry = { ...(req.body || {}) };
+        const targetMf = String(entry['Mini Factory'] || '').trim();
+
+        if (['PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+          if (!mfMatches(user.assigned_mf, targetMf)) {
+            res.status(403).json({ ok: false, error: `You can only log/edit morning escalations for ${user.assigned_mf}.` });
+            return;
+          }
+          entry['Mini Factory'] = user.assigned_mf;
+        }
+
+        const result = saveTodayEscalationToDb(entry, periodYm, {
+          username: user.username,
+          full_name: user.full_name,
+          role: user.role,
+        });
+        if (!result.ok) {
+          res.status(400).json(result);
+          return;
+        }
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ...result, today_escalations: payload.today_escalations, payload });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error saving morning escalation' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/delete_today_esc',
+    requireAuth,
+    requireRoles(['DATA_ADMIN', 'PLANT_HEAD', 'PRODUCTION_COORDINATOR', 'MF_MANAGER']),
+    (req, res) => {
+      try {
+        const user = req.authUser!;
+        const periodYm = normalizePeriodYm(req.body?.period || req.query.period);
+        const escId = String(req.body?.Esc_ID || '').trim();
+        if (!escId) {
+          res.status(400).json({ ok: false, error: 'Missing Esc_ID' });
+          return;
+        }
+        if (['PRODUCTION_COORDINATOR', 'MF_MANAGER'].includes(user.role)) {
+          const allEscs = getTodayEscalationsFromDb(periodYm);
+          const found = allEscs.find((e) => e.Esc_ID === escId);
+          if (found && !mfMatches(user.assigned_mf, found['Mini Factory'])) {
+            res.status(403).json({ ok: false, error: `You can only delete morning escalations for ${user.assigned_mf}.` });
+            return;
+          }
+        }
+        const result = deleteTodayEscalationFromDb(escId, periodYm);
+        const payload = buildScopedDataForUser(periodYm, user);
+        res.json({ ...result, today_escalations: payload.today_escalations, payload });
+      } catch (e: any) {
+        res.status(500).json({ ok: false, error: e?.message || 'Error deleting morning escalation' });
       }
     }
   );

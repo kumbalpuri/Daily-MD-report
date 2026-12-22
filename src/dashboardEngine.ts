@@ -11,6 +11,7 @@ export async function bootDashboardEngine() {
 
   let DATA: any = null;
   let DEV_LIST: any[] = [];
+  let TODAY_ESC_LIST: any[] = [];
   let CALLOUT_NOTES: any[] = [];
   let MANPOWER_ACTIONS: Record<string, { hr_status: string; supervisor_action: string }> = {};
   const CAL_MAP: Record<string, any> = {};
@@ -27,43 +28,43 @@ export async function bootDashboardEngine() {
   const ROLE_VIEW_ACCESS: Record<string, Record<string, ViewAccessLevel>> = {
     DATA_ADMIN: {
       "daily-exec": "W", exec2: "W", parts: "W", "4m": "W", rmpm: "W", crm: "W",
-      manpower: "W", "missing-price": "W", "team-leader": "W",
-      workflow: "W", users: "W", "data-hub": "W",
+      manpower: "W", "missing-price": "W", "daily-report": "W", "shift-report": "W",
+      "team-leader": "W", workflow: "W", users: "W", "data-hub": "W",
     },
     PRODUCTION_PLANNER: {
       "daily-exec": "R", exec2: "R", parts: "R", "4m": "R", rmpm: "R", crm: "R",
-      manpower: "R", "missing-price": "N", "team-leader": "R",
-      workflow: "N", users: "N", "data-hub": "W",
+      manpower: "R", "missing-price": "N", "daily-report": "R", "shift-report": "R",
+      "team-leader": "R", workflow: "N", users: "N", "data-hub": "W",
     },
     PRODUCTION_COORDINATOR: {
       "daily-exec": "R", exec2: "R", parts: "W", "4m": "W", rmpm: "R", crm: "R",
-      manpower: "W", "missing-price": "N", "team-leader": "W",
-      workflow: "R", users: "N", "data-hub": "R",
+      manpower: "W", "missing-price": "N", "daily-report": "W", "shift-report": "W",
+      "team-leader": "W", workflow: "R", users: "N", "data-hub": "R",
     },
     MF_MANAGER: {
       "daily-exec": "R", exec2: "R", parts: "W", "4m": "W", rmpm: "R", crm: "R",
-      manpower: "W", "missing-price": "N", "team-leader": "W",
-      workflow: "R", users: "N", "data-hub": "R",
+      manpower: "W", "missing-price": "N", "daily-report": "W", "shift-report": "W",
+      "team-leader": "W", workflow: "R", users: "N", "data-hub": "R",
     },
     PLANT_HEAD: {
       "daily-exec": "W", exec2: "W", parts: "W", "4m": "W", rmpm: "W", crm: "W",
-      manpower: "W", "missing-price": "W", "team-leader": "W",
-      workflow: "W", users: "N", "data-hub": "W",
+      manpower: "W", "missing-price": "W", "daily-report": "W", "shift-report": "W",
+      "team-leader": "W", workflow: "W", users: "N", "data-hub": "W",
     },
     OPERATION_HEAD: {
       "daily-exec": "R", exec2: "R", parts: "R", "4m": "R", rmpm: "R", crm: "R",
-      manpower: "R", "missing-price": "N", "team-leader": "N",
-      workflow: "R", users: "N", "data-hub": "N",
+      manpower: "R", "missing-price": "N", "daily-report": "R", "shift-report": "R",
+      "team-leader": "N", workflow: "R", users: "N", "data-hub": "N",
     },
     SHIFT_SUPERVISOR: {
       "daily-exec": "R", exec2: "N", parts: "W", "4m": "W", rmpm: "N", crm: "N",
-      manpower: "R", "missing-price": "N", "team-leader": "W",
-      workflow: "R", users: "N", "data-hub": "N",
+      manpower: "R", "missing-price": "N", "daily-report": "W", "shift-report": "R",
+      "team-leader": "W", workflow: "R", users: "N", "data-hub": "N",
     },
     TEAM_LEADER: {
       "daily-exec": "N", exec2: "N", parts: "N", "4m": "N", rmpm: "N", crm: "N",
-      manpower: "N", "missing-price": "N", "team-leader": "W",
-      workflow: "N", users: "N", "data-hub": "N",
+      manpower: "N", "missing-price": "N", "daily-report": "N", "shift-report": "N",
+      "team-leader": "W", workflow: "N", users: "N", "data-hub": "N",
     },
   };
 
@@ -270,6 +271,19 @@ export async function bootDashboardEngine() {
     tlMf: "ALL",
     tlShift: "A",
     tlName: "",
+    drUnit: "VAL",
+    drActiveOnly: true,
+    drNegOnly: false,
+    drExpanded: [] as string[],
+    drSubView: "YESTERDAY",
+    todayPlanDate: "",
+    tpExpanded: [] as string[],
+    shMode: "DAY",
+    shUnit: "QTY",
+    shFilter: "ALL",
+    shActiveOnly: true,
+    shNegOnly: false,
+    shExpanded: [] as string[],
     partsCols: {
       add4m: true,
       mf: true,
@@ -1633,6 +1647,24 @@ export async function bootDashboardEngine() {
       }
     }
 
+    const selTpDate = document.getElementById("sel-today-plan-date") as HTMLSelectElement | null;
+    if (selTpDate) {
+      const planDates: string[] = Array.isArray(m.plan_dates) && m.plan_dates.length
+        ? m.plan_dates
+        : (m.calendar || []).map((c: any) => c.date);
+      selTpDate.innerHTML = "";
+      planDates.forEach((d: string) => {
+        const opt = document.createElement("option");
+        opt.value = d;
+        opt.textContent = CAL_MAP[d]?.display ? `${CAL_MAP[d].display} (${CAL_MAP[d].is_working ? "Working" : "Off"})` : fmtDRDateDMY(d);
+        selTpDate.appendChild(opt);
+      });
+      if (!STATE.todayPlanDate || !planDates.includes(STATE.todayPlanDate)) {
+        STATE.todayPlanDate = m.default_today_date || STATE.selectedDate || planDates[0] || "";
+      }
+      if (STATE.todayPlanDate) selTpDate.value = STATE.todayPlanDate;
+    }
+
     // Build date options for Production Planner & Team Leader views (fallback to full period month if Calendar.xlsx missing)
     const roleCalList = (m.calendar && m.calendar.length)
       ? m.calendar
@@ -2016,6 +2048,8 @@ export async function bootDashboardEngine() {
       if (getViewAccess(CURRENT_USER, "manpower") !== "N") {
         renderManpowerTab();
       }
+      if (tabId === "daily-report" && getViewAccess(CURRENT_USER, "daily-report") !== "N") renderDailyReportTab();
+      if (tabId === "shift-report" && getViewAccess(CURRENT_USER, "shift-report") !== "N") renderShiftReportTab();
       if (tabId === "planner") renderPlannerTab();
       if (tabId === "team-leader") renderTeamLeaderTab();
       if (tabId === "workflow") renderWorkflowTab();
@@ -2156,8 +2190,12 @@ export async function bootDashboardEngine() {
     const snap = computeMetricsForSelectedDate();
     const hdrSub = document.getElementById("hdr-sub-meta");
     if (hdrSub) {
+      const tz = DATA?.meta?.tz_info;
+      const tzTag = tz?.used_time_shift
+        ? ` | SAP DE→IST (${tz.shift_day_start || "07:30"} Shift Day, ${tz.shifted_rows || 0} shifted)`
+        : "";
       hdrSub.textContent =
-        `Selected Date: ${snap.displayDate} | Working Days Elapsed: ${snap.elapsedWorkDays}/${snap.totWorkDays} (${snap.prorataPct}% Prorata) | Remaining: ${snap.remainingWorkDays}d`;
+        `Selected Date: ${snap.displayDate} | Working Days Elapsed: ${snap.elapsedWorkDays}/${snap.totWorkDays} (${snap.prorataPct}% Prorata) | Remaining: ${snap.remainingWorkDays}d${tzTag}`;
     }
 
     const filteredParts = snap.parts.filter((r: any) => matchesMFAndLine(r.mf, r.line));
@@ -2173,6 +2211,8 @@ export async function bootDashboardEngine() {
     renderDailyExecutiveUpdate();
     renderManpowerTab();
     renderMissingPriceTab();
+    if (getViewAccess(CURRENT_USER, "daily-report") !== "N") renderDailyReportTab();
+    if (getViewAccess(CURRENT_USER, "shift-report") !== "N") renderShiftReportTab();
     renderPlannerTab();
     renderTeamLeaderTab();
     renderWorkflowTab();
@@ -7699,6 +7739,7 @@ export async function bootDashboardEngine() {
       populatePeriodSelectors(DATA.meta.periods);
     }
     DEV_LIST = Array.isArray(DATA.deviations) ? [...DATA.deviations] : [];
+    TODAY_ESC_LIST = Array.isArray(DATA.today_escalations) ? [...DATA.today_escalations] : [];
     CALLOUT_NOTES = Array.isArray(DATA.callouts) ? [...DATA.callouts] : [];
     MANPOWER_ACTIONS = DATA.manpower_actions || {};
     const kpiBtn = document.getElementById("btn-kpi-toggle");
@@ -7744,6 +7785,7 @@ export async function bootDashboardEngine() {
     if (DATA?.meta?.period_ym) STATE.periodYm = DATA.meta.period_ym;
     if (Array.isArray(DATA?.meta?.periods)) populatePeriodSelectors(DATA.meta.periods);
     DEV_LIST = Array.isArray(DATA.deviations) ? [...DATA.deviations] : [];
+    TODAY_ESC_LIST = Array.isArray(DATA.today_escalations) ? [...DATA.today_escalations] : [];
     CALLOUT_NOTES = Array.isArray(DATA.callouts) ? [...DATA.callouts] : [];
     MANPOWER_ACTIONS = DATA.manpower_actions || {};
     populateDropdowns();
@@ -9307,6 +9349,7 @@ export async function bootDashboardEngine() {
     CURRENT_USER = null;
     DATA = null;
     DEV_LIST = [];
+    TODAY_ESC_LIST = [];
     USERS_LIST = [];
     document.body.classList.remove("tl-only-mode");
     const pill = document.getElementById("user-identity-pill");
@@ -9315,12 +9358,1588 @@ export async function bootDashboardEngine() {
     await initAuthGate(false);
   }
 
+  // ============================================================================
+  // v40: TAB 9 (DAILY REPORT & MORNING PLAN) & TAB 10 (SHIFT PLAN VS ACTUAL)
+  // ============================================================================
+  function fmtDRDateDMY(iso: string): string {
+    if (!iso) return "--";
+    const s = String(iso).slice(0, 10);
+    const parts = s.split("-");
+    if (parts.length !== 3) return s;
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const mi = parseInt(parts[1], 10) - 1;
+    return `${parts[2]}-${months[mi] || parts[1]}-${parts[0]}`;
+  }
+
+  function drNormMFName(mf: any): string {
+    const up = String(mf || "").trim().toUpperCase();
+    if (up === "MF1" || up === "M1" || up.includes("MINI FACTORY 1")) return "MF1";
+    if (up === "MF2" || up === "M2" || up.includes("MINI FACTORY 2")) return "MF2";
+    if (up === "MF3" || up === "M3" || up.includes("MINI FACTORY 3")) return "MF3";
+    if (up.includes("MACHINING") || up === "M/C") return "Machining";
+    return String(mf || "").trim() || "Other";
+  }
+
+  function drMFPillClass(mf: string): string {
+    const n = drNormMFName(mf);
+    if (n === "MF1") return "mf-1";
+    if (n === "MF2") return "mf-2";
+    if (n === "MF3") return "mf-3";
+    if (n === "Machining") return "mf-mc";
+    return "";
+  }
+
+  function getV40Product4MDevs(mfName: string, partNo: string, prodKey: string, refDate: string, statusMode = "OPEN") {
+    const normMf = drNormMFName(mfName);
+    return (DEV_LIST || []).filter((d: any) => {
+      const dm = drNormMFName(d["Mini Factory"]);
+      const dPart = String(d["Product Number"] || "").trim();
+      const dKey = String(d["Key"] || "").trim();
+      const matchPart = (partNo && dPart === partNo) || (prodKey && dKey === prodKey) || (dPart === "ALL" && dm === normMf);
+      if (!matchPart) return false;
+      const st = String(d["Status"] || "Open").trim().toLowerCase();
+      if (statusMode === "OPEN" && (st === "closed" || st === "resolved")) return false;
+      if (statusMode === "CLOSED" && st !== "closed" && st !== "resolved") return false;
+      const rDate = String(d["Report_Date"] || d["Entry_Date"] || "").slice(0, 10);
+      if (rDate && refDate && rDate > refDate) return false;
+      return true;
+    });
+  }
+
+  function canWriteDailyReport(): boolean {
+    return getViewAccess(CURRENT_USER, "daily-report") === "W";
+  }
+
+  function setDailyReportSubView(view: string) {
+    STATE.drSubView = view === "TODAY" ? "TODAY" : "YESTERDAY";
+    document.getElementById("btn-dr-sub-yday")?.classList.toggle("active", STATE.drSubView === "YESTERDAY");
+    document.getElementById("btn-dr-sub-today")?.classList.toggle("active", STATE.drSubView === "TODAY");
+    const ySec = document.getElementById("dr-sec-yesterday");
+    const tSec = document.getElementById("dr-sec-today");
+    if (ySec) ySec.style.display = STATE.drSubView === "YESTERDAY" ? "" : "none";
+    if (tSec) tSec.style.display = STATE.drSubView === "TODAY" ? "" : "none";
+    if (STATE.drSubView === "TODAY") renderTodayPlanSection();
+    else renderDailyReportTab();
+  }
+
+  function setDailyReportUnit(unit: string) {
+    STATE.drUnit = unit === "QTY" ? "QTY" : "VAL";
+    document.getElementById("btn-dr-val")?.classList.toggle("active", STATE.drUnit === "VAL");
+    document.getElementById("btn-dr-qty")?.classList.toggle("active", STATE.drUnit === "QTY");
+    renderDailyReportTab();
+  }
+
+  function toggleDailyReportActiveOnly(checked: boolean) {
+    STATE.drActiveOnly = Boolean(checked);
+    renderDailyReportTab();
+  }
+
+  function toggleDailyReportNegOnly(checked: boolean) {
+    STATE.drNegOnly = Boolean(checked);
+    const chk = document.getElementById("chk-dr-neg") as HTMLInputElement | null;
+    if (chk) chk.checked = STATE.drNegOnly;
+    renderDailyReportTab();
+  }
+
+  function toggleDailyReportMF(key: string) {
+    const idx = STATE.drExpanded.indexOf(key);
+    if (idx >= 0) STATE.drExpanded.splice(idx, 1);
+    else STATE.drExpanded.push(key);
+    renderDailyReportTab();
+  }
+
+  function expandCollapseDailyReport(open: boolean) {
+    if (!open) {
+      STATE.drExpanded = [];
+      renderDailyReportTab();
+      return;
+    }
+    const res = buildDailyReportData();
+    STATE.drExpanded = res.blocks.map((b: any) => b.key);
+    renderDailyReportTab();
+  }
+
+  function toggleDailyReportPresentMode() {
+    const pnl = document.getElementById("pnl-daily-report");
+    const btn = document.getElementById("btn-dr-present");
+    if (!pnl) return;
+    const isNow = !pnl.classList.contains("dr-present-mode");
+    pnl.classList.toggle("dr-present-mode", isNow);
+    if (btn) {
+      btn.textContent = isNow ? "✕ Exit Present" : "🖥️ Present View";
+      btn.classList.toggle("btn-present-active", isNow);
+    }
+  }
+
+  function exitDailyReportPresentMode() {
+    const pnl = document.getElementById("pnl-daily-report");
+    const btn = document.getElementById("btn-dr-present");
+    if (pnl && pnl.classList.contains("dr-present-mode")) {
+      pnl.classList.remove("dr-present-mode");
+      if (btn) {
+        btn.textContent = "🖥️ Present View";
+        btn.classList.remove("btn-present-active");
+      }
+    }
+  }
+
+  function buildDailyReportData() {
+    const snap = computeMetricsForSelectedDate();
+    const selDate = STATE.selectedDate || DATA?.meta?.default_ref_date || "";
+    const dmy = fmtDRDateDMY(selDate);
+    const statusMode = (document.getElementById("sel-dr-4m-status") as HTMLSelectElement | null)?.value || "OPEN";
+    const q = ((document.getElementById("inp-dr-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const isVal = STATE.drUnit === "VAL";
+
+    const mfBuckets: Record<string, any> = {};
+    const baseOrder = ["MF1", "MF2", "MF3", "Machining"];
+    baseOrder.forEach((m) => {
+      if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
+      mfBuckets[m] = {
+        key: `DR::${selDate}::${m}`,
+        mf: m,
+        raw_mf: m,
+        is_mach: m === "Machining",
+        dmy,
+        day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
+        day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
+        open_4m: 0,
+        items: [] as any[],
+      };
+    });
+
+    (snap.parts || []).filter((p: any) => matchesMFAndLine(p.mf, p.line)).forEach((p: any) => {
+      const m = drNormMFName(p.mf);
+      if (!mfBuckets[m]) {
+        if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
+        mfBuckets[m] = {
+          key: `DR::${selDate}::${m}`,
+          mf: m,
+          raw_mf: p.mf || m,
+          is_mach: isMachiningMF(m),
+          dmy,
+          day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
+          day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
+          open_4m: 0,
+          items: [] as any[],
+        };
+      }
+      const b = mfBuckets[m];
+      const devs = getV40Product4MDevs(m, p.part, p.key, selDate, statusMode);
+      const devTxt = devs.map((d: any) => `${d["4M Category"] || ""} ${d["Issues"] || ""} ${d["Action Taken"] || ""}`).join(" ");
+      if (q) {
+        const hay = `${m} ${p.part} ${p.name} ${p.line || ""} ${devTxt}`.toLowerCase();
+        if (!hay.includes(q)) return;
+      }
+
+      const pr = b.is_mach ? 0 : Number(p.unit_price || 0);
+      const dpq = Number(p.day_plan_q || 0);
+      const daq = Number(p.day_act_q || 0);
+      const mpq = Number(p.cumm_plan_q || 0);
+      const maq = Number(p.cumm_act_q || 0);
+
+      b.day_p_q += dpq; b.day_a_q += daq; b.mtd_p_q += mpq; b.mtd_a_q += maq;
+      b.day_p_v += dpq * pr; b.day_a_v += daq * pr; b.mtd_p_v += mpq * pr; b.mtd_a_v += maq * pr;
+
+      const hasAct = dpq > 0 || daq !== 0 || mpq > 0 || maq !== 0;
+      const dayDelta = isVal && !b.is_mach ? (daq - dpq) * pr : (daq - dpq);
+      if ((!STATE.drActiveOnly || hasAct) && (!STATE.drNegOnly || dayDelta < -0.001)) {
+        b.items.push({
+          key: p.key,
+          part: p.part,
+          name: p.name,
+          line: p.line || "",
+          dpq, daq, mpq, maq,
+          dpv: dpq * pr, dav: daq * pr, mpv: mpq * pr, mav: maq * pr,
+          devs,
+        });
+      }
+    });
+
+    const blocks = Object.values(mfBuckets).map((b: any) => {
+      const mfDevs = (DEV_LIST || []).filter((d: any) => {
+        if (drNormMFName(d["Mini Factory"]) !== b.mf) return false;
+        const st = String(d["Status"] || "Open").trim().toLowerCase();
+        if (statusMode === "OPEN" && (st === "closed" || st === "resolved")) return false;
+        if (statusMode === "CLOSED" && st !== "closed" && st !== "resolved") return false;
+        return true;
+      });
+      b.open_4m = mfDevs.length;
+      return b;
+    });
+
+    const tot = {
+      day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
+      day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
+      open_4m: 0,
+    };
+    blocks.forEach((b: any) => {
+      tot.day_p_q += b.day_p_q; tot.day_a_q += b.day_a_q;
+      tot.mtd_p_q += b.mtd_p_q; tot.mtd_a_q += b.mtd_a_q;
+      tot.day_p_v += b.day_p_v; tot.day_a_v += b.day_a_v;
+      tot.mtd_p_v += b.mtd_p_v; tot.mtd_a_v += b.mtd_a_v;
+      tot.open_4m += b.open_4m;
+    });
+    return { dmy, selDate, blocks, tot };
+  }
+
+  function renderDailyReportTab() {
+    if (!DATA || getViewAccess(CURRENT_USER, "daily-report") === "N") return;
+    const badge = document.getElementById("dr-date-badge");
+    if (badge) badge.textContent = fmtDRDateDMY(STATE.selectedDate || DATA?.meta?.default_ref_date || "");
+
+    const addEscBtn = document.getElementById("btn-tp-add-esc");
+    if (addEscBtn) addEscBtn.style.display = canWriteDailyReport() ? "" : "none";
+
+    if (STATE.drSubView === "TODAY") {
+      renderTodayPlanSection();
+      return;
+    }
+
+    const { dmy, blocks, tot } = buildDailyReportData();
+    const isVal = STATE.drUnit === "VAL";
+    const fmtM = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
+
+    const kpiRow = document.getElementById("dr-kpi-row");
+    if (kpiRow) {
+      const dp = isVal ? tot.day_p_v : tot.day_p_q;
+      const da = isVal ? tot.day_a_v : tot.day_a_q;
+      const dd = da - dp;
+      const dAch = dp > 0 ? (da / dp) * 100 : (da > 0 ? 100 : 0);
+      const mp = isVal ? tot.mtd_p_v : tot.mtd_p_q;
+      const ma = isVal ? tot.mtd_a_v : tot.mtd_a_q;
+      const md = ma - mp;
+      const mAch = mp > 0 ? (ma / mp) * 100 : (ma > 0 ? 100 : 0);
+      kpiRow.innerHTML = `
+        <div class="dr-kpi-card" style="border-left-color:#1d4ed8;">
+          <div class="dr-kpi-lbl">Day Actual (${escHtml(dmy)})</div>
+          <div class="dr-kpi-val">${fmtM(da)}</div>
+          <div class="dr-kpi-sub">Plan: ${fmtM(dp)} • Ach: ${dAch.toFixed(1)}%</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:${dd < 0 ? "#dc2626" : "#059669"};">
+          <div class="dr-kpi-lbl">Day Variance</div>
+          <div class="dr-kpi-val" style="color:${dd < 0 ? "var(--red)" : "var(--green)"};">${dd >= 0 ? "+" : ""}${fmtM(dd)}</div>
+          <div class="dr-kpi-sub">${isVal ? scaleUnitLabel() : "Nos"} vs Daily Plan</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:#0f766e;">
+          <div class="dr-kpi-lbl">MTD Actual</div>
+          <div class="dr-kpi-val">${fmtM(ma)}</div>
+          <div class="dr-kpi-sub">Plan: ${fmtM(mp)} • Ach: ${mAch.toFixed(1)}%</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:${md < 0 ? "#dc2626" : "#059669"};">
+          <div class="dr-kpi-lbl">MTD Variance</div>
+          <div class="dr-kpi-val" style="color:${md < 0 ? "var(--red)" : "var(--green)"};">${md >= 0 ? "+" : ""}${fmtM(md)}</div>
+          <div class="dr-kpi-sub">Cumulative through ${escHtml(dmy)}</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:#d97706;">
+          <div class="dr-kpi-lbl">4M Deviations</div>
+          <div class="dr-kpi-val">${tot.open_4m}</div>
+          <div class="dr-kpi-sub">Filtered 4M items</div>
+        </div>
+      `;
+    }
+
+    const tb = document.getElementById("tb-daily-report");
+    const tf = document.getElementById("tf-daily-report");
+    if (!tb || !tf) return;
+
+    const canAdd4M = canDoAction("A5");
+    let html = "";
+    blocks.forEach((b: any) => {
+      const hideV = isVal && b.is_mach;
+      const dp = isVal ? b.day_p_v : b.day_p_q;
+      const da = isVal ? b.day_a_v : b.day_a_q;
+      const dd = da - dp;
+      const dAch = dp > 0 ? (da / dp) * 100 : (da > 0 ? 100 : 0);
+      const mp = isVal ? b.mtd_p_v : b.mtd_p_q;
+      const ma = isVal ? b.mtd_a_v : b.mtd_a_q;
+      const md = ma - mp;
+      const mAch = mp > 0 ? (ma / mp) * 100 : (ma > 0 ? 100 : 0);
+      const isOpen = STATE.drExpanded.includes(b.key);
+      const keyEsc = escHtml(b.key).replace(/'/g, "\\'");
+
+      html += `
+        <tr class="dr-mf-row ${isOpen ? "dr-expanded-row" : ""}" onclick="toggleDailyReportMF('${keyEsc}')">
+          <td style="font-weight:700;white-space:nowrap;">${escHtml(b.dmy)}</td>
+          <td class="dr-mf-cell">
+            <span class="dr-toggle-icon">${isOpen ? "▾" : "▸"}</span>
+            <span class="dr-mf-pill ${drMFPillClass(b.mf)}">${escHtml(b.mf)}</span>
+            <span style="font-size:9.5px;color:var(--text-muted);margin-left:3px;">(${b.items.length})</span>
+          </td>
+          <td class="num">${hideV ? "--" : fmtM(dp)}</td>
+          <td class="num" style="font-weight:800;">${hideV ? "--" : fmtM(da)}</td>
+          <td class="num" style="font-weight:800;color:${hideV ? "var(--text-muted)" : (dd < 0 ? "var(--red)" : "var(--green)")};">${hideV ? "--" : ((dd >= 0 ? "+" : "") + fmtM(dd))}</td>
+          <td class="num">${hideV ? "--" : `<span class="pill ${dAch >= 95 ? "green" : (dAch >= 80 ? "amber" : "red")}">${dAch.toFixed(0)}%</span>`}</td>
+          <td class="num">${hideV ? "--" : fmtM(mp)}</td>
+          <td class="num" style="font-weight:800;">${hideV ? "--" : fmtM(ma)}</td>
+          <td class="num" style="font-weight:800;color:${hideV ? "var(--text-muted)" : (md < 0 ? "var(--red)" : "var(--green)")};">${hideV ? "--" : ((md >= 0 ? "+" : "") + fmtM(md))}</td>
+          <td class="num">${hideV ? "--" : `<span class="pill ${mAch >= 95 ? "green" : (mAch >= 80 ? "amber" : "red")}">${mAch.toFixed(0)}%</span>`}</td>
+          <td class="num"><span class="pill ${b.open_4m > 0 ? "red" : "green"}">${b.open_4m}</span></td>
+        </tr>
+      `;
+
+      if (isOpen) {
+        const inner = b.items.length
+          ? b.items.map((it: any) => {
+              const idp = isVal ? it.dpv : it.dpq;
+              const ida = isVal ? it.dav : it.daq;
+              const idd = ida - idp;
+              const imp = isVal ? it.mpv : it.mpq;
+              const ima = isVal ? it.mav : it.maq;
+              const imd = ima - imp;
+              const firstDev = it.devs?.[0];
+              const devHtml = firstDev
+                ? `<span class="m4-badge m4-${escHtml(firstDev["4M Category"] || "Machine")}">${escHtml(firstDev["4M Category"] || "")}</span> ${escHtml(String(firstDev["Issues"] || "").slice(0, 65))}`
+                : `<span style="color:var(--text-muted);">--</span>`;
+              const pkEsc = escHtml(it.key || `PART::${b.raw_mf}::${it.part}`).replace(/'/g, "\\'");
+              const mfEsc = escHtml(b.raw_mf || b.mf).replace(/'/g, "\\'");
+              const pNoEsc = escHtml(it.part).replace(/'/g, "\\'");
+              const pNmEsc = escHtml(it.name).replace(/'/g, "\\'");
+              return `
+                <tr>
+                  <td style="font-weight:800;color:var(--blue);white-space:nowrap;">${escHtml(it.part)}</td>
+                  <td style="min-width:150px;">${escHtml(it.name)}</td>
+                  <td class="num">${hideV ? "--" : fmtM(idp)}</td>
+                  <td class="num" style="font-weight:700;">${hideV ? "--" : fmtM(ida)}</td>
+                  <td class="num" style="color:${idd < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${hideV ? "--" : ((idd >= 0 ? "+" : "") + fmtM(idd))}</td>
+                  <td class="num">${hideV ? "--" : fmtM(imp)}</td>
+                  <td class="num" style="font-weight:700;">${hideV ? "--" : fmtM(ima)}</td>
+                  <td class="num" style="color:${imd < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${hideV ? "--" : ((imd >= 0 ? "+" : "") + fmtM(imd))}</td>
+                  <td class="wrap-cell" style="min-width:180px;">${devHtml}</td>
+                  <td class="center">${canAdd4M ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}')">+4M</button>` : "--"}</td>
+                </tr>
+              `;
+            }).join("")
+          : `<tr><td colspan="10" class="center" style="padding:10px;color:var(--text-muted);">No matching products for ${escHtml(b.mf)}.</td></tr>`;
+
+        html += `
+          <tr class="dr-drill-wrap">
+            <td colspan="11">
+              <div class="dr-drill-inner">
+                <div class="dr-drill-sec-hdr">
+                  <span>${escHtml(b.mf)} — Product-Level Recap (${escHtml(b.dmy)})</span>
+                  <span class="pill blue">${b.items.length} Products</span>
+                </div>
+                <div class="dr-tbl-wrap">
+                  <table class="data-grid">
+                    <thead>
+                      <tr>
+                        <th>Part #</th><th>Product Name</th>
+                        <th class="num">Day Plan</th><th class="num">Day Act</th><th class="num">Day Δ</th>
+                        <th class="num">MTD Plan</th><th class="num">MTD Act</th><th class="num">MTD Δ</th>
+                        <th>4M Issue Summary</th><th class="center">+4M</th>
+                      </tr>
+                    </thead>
+                    <tbody>${inner}</tbody>
+                  </table>
+                </div>
+              </div>
+            </td>
+          </tr>
+        `;
+      }
+    });
+
+    tb.innerHTML = html || `<tr><td colspan="11" class="center" style="padding:16px;color:var(--text-muted);">No data available for selected date.</td></tr>`;
+
+    const tdp = isVal ? tot.day_p_v : tot.day_p_q;
+    const tda = isVal ? tot.day_a_v : tot.day_a_q;
+    const tdd = tda - tdp;
+    const tdAch = tdp > 0 ? (tda / tdp) * 100 : (tda > 0 ? 100 : 0);
+    const tmp = isVal ? tot.mtd_p_v : tot.mtd_p_q;
+    const tma = isVal ? tot.mtd_a_v : tot.mtd_a_q;
+    const tmd = tma - tmp;
+    const tmAch = tmp > 0 ? (tma / tmp) * 100 : (tma > 0 ? 100 : 0);
+    tf.innerHTML = `
+      <tr>
+        <td>${escHtml(dmy)}</td>
+        <td>TOTAL</td>
+        <td class="num">${fmtM(tdp)}</td>
+        <td class="num">${fmtM(tda)}</td>
+        <td class="num" style="color:${tdd < 0 ? "var(--red)" : "var(--green)"};">${tdd >= 0 ? "+" : ""}${fmtM(tdd)}</td>
+        <td class="num">${tdAch.toFixed(1)}%</td>
+        <td class="num">${fmtM(tmp)}</td>
+        <td class="num">${fmtM(tma)}</td>
+        <td class="num" style="color:${tmd < 0 ? "var(--red)" : "var(--green)"};">${tmd >= 0 ? "+" : ""}${fmtM(tmd)}</td>
+        <td class="num">${tmAch.toFixed(1)}%</td>
+        <td class="num">${tot.open_4m}</td>
+      </tr>
+    `;
+  }
+
+  function exportDailyReportCSV() {
+    const { dmy, blocks } = buildDailyReportData();
+    const rows = [["Date", "MiniFactory", "Day Plan Qty", "Day Actual Qty", "Day Delta Qty", "MTD Plan Qty", "MTD Actual Qty", "Day Plan Val", "Day Actual Val", "MTD Plan Val", "MTD Actual Val", "Open 4M"]];
+    blocks.forEach((b: any) => {
+      rows.push([
+        dmy, b.mf,
+        b.day_p_q.toFixed(0), b.day_a_q.toFixed(0), (b.day_a_q - b.day_p_q).toFixed(0),
+        b.mtd_p_q.toFixed(0), b.mtd_a_q.toFixed(0),
+        b.is_mach ? "" : b.day_p_v.toFixed(2), b.is_mach ? "" : b.day_a_v.toFixed(2),
+        b.is_mach ? "" : b.mtd_p_v.toFixed(2), b.is_mach ? "" : b.mtd_a_v.toFixed(2),
+        String(b.open_4m),
+      ]);
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Daily_Report_Summary_${dmy}.csv`;
+    a.click();
+  }
+
+  function exportDailyReportDetailCSV() {
+    const { dmy, blocks } = buildDailyReportData();
+    const rows = [["Date", "MiniFactory", "Product No.", "Product Name", "Day Plan Qty", "Day Actual Qty", "MTD Plan Qty", "MTD Actual Qty", "4M Category", "4M Issue"]];
+    blocks.forEach((b: any) => {
+      b.items.forEach((it: any) => {
+        const d0 = it.devs?.[0];
+        rows.push([
+          dmy, b.mf, it.part, it.name,
+          it.dpq.toFixed(0), it.daq.toFixed(0), it.mpq.toFixed(0), it.maq.toFixed(0),
+          d0 ? (d0["4M Category"] || "") : "", d0 ? (d0["Issues"] || "") : "",
+        ]);
+      });
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Daily_Report_Detail_${dmy}.csv`;
+    a.click();
+  }
+
+  // ---- Today's Plan & Morning Escalations (Sub-view B) ----
+  function onTodayPlanDateChange(d: string) {
+    STATE.todayPlanDate = d;
+    renderTodayPlanSection();
+  }
+
+  function toggleTodayPlanMF(key: string) {
+    const idx = STATE.tpExpanded.indexOf(key);
+    if (idx >= 0) STATE.tpExpanded.splice(idx, 1);
+    else STATE.tpExpanded.push(key);
+    renderTodayPlanSection();
+  }
+
+  function buildTodayPlanData() {
+    const planDate = STATE.todayPlanDate || DATA?.meta?.default_today_date || STATE.selectedDate || "";
+    const dmy = fmtDRDateDMY(planDate);
+    const escStatus = (document.getElementById("sel-tp-esc-status") as HTMLSelectElement | null)?.value || "OPEN";
+    const q = ((document.getElementById("inp-tp-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+
+    const prodByPart: Record<string, any> = {};
+    (DATA?.products || []).forEach((p: any) => { prodByPart[p.part] = p; });
+
+    const mfBuckets: Record<string, any> = {};
+    ["MF1", "MF2", "MF3", "Machining"].forEach((m) => {
+      if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
+      mfBuckets[m] = { key: `TP::${planDate}::${m}`, mf: m, is_mach: m === "Machining", dmy, plan_q: 0, plan_v: 0, sa: 0, sb: 0, sc: 0, items: [] as any[], esc_count: 0 };
+    });
+
+    (DATA?.planner_rows || []).forEach((pr: any) => {
+      if (String(pr.date || "").slice(0, 10) !== planDate) return;
+      const mf = drNormMFName(pr.mf);
+      if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== mf) return;
+      if (STATE.line !== "ALL" && pr.line && pr.line !== STATE.line) return;
+      if (!mfBuckets[mf]) {
+        mfBuckets[mf] = { key: `TP::${planDate}::${mf}`, mf, is_mach: isMachiningMF(mf), dmy, plan_q: 0, plan_v: 0, sa: 0, sb: 0, sc: 0, items: [] as any[], esc_count: 0 };
+      }
+      const pMeta = prodByPart[pr.part] || {};
+      const pname = pr.name || pMeta.name || "";
+      if (q && !`${mf} ${pr.part} ${pname} ${pr.line || ""}`.toLowerCase().includes(q)) return;
+      const b = mfBuckets[mf];
+      const pq = Number(pr.plan_qty || (Number(pr.shift_a || 0) + Number(pr.shift_b || 0) + Number(pr.shift_c || 0)));
+      const price = b.is_mach ? 0 : Number(pMeta.unit_price || 0);
+      b.plan_q += pq;
+      b.plan_v += pq * price;
+      b.sa += Number(pr.shift_a || 0);
+      b.sb += Number(pr.shift_b || 0);
+      b.sc += Number(pr.shift_c || 0);
+      b.items.push({ part: pr.part, name: pname, line: pr.line || pMeta.line || "", sa: Number(pr.shift_a || 0), sb: Number(pr.shift_b || 0), sc: Number(pr.shift_c || 0), qty: pq, val: pq * price });
+    });
+
+    const escFiltered = (TODAY_ESC_LIST || []).filter((e: any) => {
+      if (planDate && String(e.Plan_Date || "").slice(0, 10) !== planDate) return false;
+      const mf = drNormMFName(e["Mini Factory"]);
+      if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== mf) return false;
+      const st = String(e.Status || "Escalated").toLowerCase();
+      if (escStatus === "OPEN" && st === "closed") return false;
+      if (escStatus === "CLOSED" && st !== "closed") return false;
+      if (q) {
+        const hay = `${mf} ${e["Product Number"] || ""} ${e["Product Name"] || ""} ${e["Issue / Bottleneck"] || ""} ${e["Risk Category"] || ""} ${e["Action Owner"] || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    escFiltered.forEach((e: any) => {
+      const m = drNormMFName(e["Mini Factory"]);
+      if (mfBuckets[m]) mfBuckets[m].esc_count++;
+    });
+
+    const blocks = Object.values(mfBuckets);
+    const tot = { plan_q: 0, plan_v: 0, sa: 0, sb: 0, sc: 0, products: 0, escs: escFiltered.length };
+    blocks.forEach((b: any) => {
+      tot.plan_q += b.plan_q; tot.plan_v += b.plan_v;
+      tot.sa += b.sa; tot.sb += b.sb; tot.sc += b.sc;
+      tot.products += b.items.length;
+    });
+    return { planDate, dmy, blocks, tot, escFiltered };
+  }
+
+  function renderTodayPlanSection() {
+    if (!DATA || getViewAccess(CURRENT_USER, "daily-report") === "N") return;
+    const { planDate, dmy, blocks, tot, escFiltered } = buildTodayPlanData();
+    const canWrite = canWriteDailyReport();
+
+    const kpi = document.getElementById("tp-kpi-row");
+    if (kpi) {
+      kpi.innerHTML = `
+        <div class="dr-kpi-card" style="border-left-color:#1d4ed8;">
+          <div class="dr-kpi-lbl">Today Plan Value</div>
+          <div class="dr-kpi-val">${fmtVal(tot.plan_v)}</div>
+          <div class="dr-kpi-sub">${escHtml(dmy)} • ${scaleUnitLabel()}</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:#0f766e;">
+          <div class="dr-kpi-lbl">Today Plan Qty</div>
+          <div class="dr-kpi-val">${fmtQty(tot.plan_q)}</div>
+          <div class="dr-kpi-sub">${tot.products} scheduled items</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:#2563eb;">
+          <div class="dr-kpi-lbl">Shift Split (A / B / C)</div>
+          <div class="dr-kpi-val" style="font-size:15px;">${fmtQty(tot.sa)} / ${fmtQty(tot.sb)} / ${fmtQty(tot.sc)}</div>
+          <div class="dr-kpi-sub">Units across Shifts A, B, C</div>
+        </div>
+        <div class="dr-kpi-card" style="border-left-color:${tot.escs > 0 ? "#dc2626" : "#059669"};">
+          <div class="dr-kpi-lbl">Morning Escalations</div>
+          <div class="dr-kpi-val">${tot.escs}</div>
+          <div class="dr-kpi-sub">Management intervention queue</div>
+        </div>
+      `;
+    }
+
+    const planCnt = document.getElementById("tp-plan-count-badge");
+    if (planCnt) planCnt.textContent = `${blocks.length} MF • ${tot.products} Parts`;
+    const escCnt = document.getElementById("tp-esc-count-badge");
+    if (escCnt) escCnt.textContent = `${escFiltered.length} Escalation${escFiltered.length === 1 ? "" : "s"}`;
+
+    const tb = document.getElementById("tb-today-plan");
+    const tf = document.getElementById("tf-today-plan");
+    if (tb && tf) {
+      let html = "";
+      blocks.forEach((b: any) => {
+        const isOpen = STATE.tpExpanded.includes(b.key);
+        const keyEsc = escHtml(b.key).replace(/'/g, "\\'");
+        const mfEsc = escHtml(b.mf).replace(/'/g, "\\'");
+        html += `
+          <tr class="dr-mf-row ${isOpen ? "dr-expanded-row" : ""}" onclick="toggleTodayPlanMF('${keyEsc}')">
+            <td style="font-weight:700;white-space:nowrap;">${escHtml(b.dmy)}</td>
+            <td class="dr-mf-cell"><span class="dr-toggle-icon">${isOpen ? "▾" : "▸"}</span><span class="dr-mf-pill ${drMFPillClass(b.mf)}">${escHtml(b.mf)}</span></td>
+            <td class="num" style="font-weight:800;">${b.is_mach ? "--" : fmtVal(b.plan_v)}</td>
+            <td class="num" style="font-weight:800;">${fmtQty(b.plan_q)}</td>
+            <td class="num">${fmtQty(b.sa)}</td>
+            <td class="num">${fmtQty(b.sb)}</td>
+            <td class="num">${fmtQty(b.sc)}</td>
+            <td class="num">${b.items.length}</td>
+            <td class="num"><span class="pill ${b.esc_count > 0 ? "red" : "green"}">${b.esc_count}</span></td>
+            <td class="center">${canWrite ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNewTodayEscModal('MF','${mfEsc}','ALL','Mini Factory Summary')">+Esc</button>` : "--"}</td>
+          </tr>
+        `;
+        if (isOpen) {
+          const inner = b.items.length
+            ? b.items.map((it: any) => {
+                const pEsc = escHtml(it.part).replace(/'/g, "\\'");
+                const nmEsc = escHtml(it.name).replace(/'/g, "\\'");
+                return `
+                  <tr>
+                    <td style="font-weight:800;color:var(--blue);white-space:nowrap;">${escHtml(it.part)}</td>
+                    <td>${escHtml(it.name)}</td>
+                    <td>${escHtml(it.line || "--")}</td>
+                    <td class="num">${b.is_mach ? "--" : fmtVal(it.val)}</td>
+                    <td class="num" style="font-weight:800;">${fmtQty(it.qty)}</td>
+                    <td class="num">${fmtQty(it.sa)}</td>
+                    <td class="num">${fmtQty(it.sb)}</td>
+                    <td class="num">${fmtQty(it.sc)}</td>
+                    <td class="center">${canWrite ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNewTodayEscModal('PART','${mfEsc}','${pEsc}','${nmEsc}')">+Esc</button>` : "--"}</td>
+                  </tr>
+                `;
+              }).join("")
+            : `<tr><td colspan="9" class="center" style="padding:10px;color:var(--text-muted);">No production plan rows scheduled on ${escHtml(dmy)} for ${escHtml(b.mf)}.</td></tr>`;
+          html += `
+            <tr class="dr-drill-wrap">
+              <td colspan="10">
+                <div class="dr-drill-inner">
+                  <div class="dr-drill-sec-hdr"><span>${escHtml(b.mf)} — Shift A/B/C Product Plan (${escHtml(dmy)})</span><span class="pill blue">${b.items.length} Products</span></div>
+                  <div class="dr-tbl-wrap">
+                    <table class="data-grid">
+                      <thead><tr><th>Part #</th><th>Product Name</th><th>Line</th><th class="num">Plan Val</th><th class="num">Total Qty</th><th class="num">Shift A</th><th class="num">Shift B</th><th class="num">Shift C</th><th class="center">Action</th></tr></thead>
+                      <tbody>${inner}</tbody>
+                    </table>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          `;
+        }
+      });
+      tb.innerHTML = html || `<tr><td colspan="10" class="center" style="padding:14px;color:var(--text-muted);">No plan scheduled for ${escHtml(planDate)}.</td></tr>`;
+      tf.innerHTML = `
+        <tr>
+          <td>${escHtml(dmy)}</td><td>TOTAL</td>
+          <td class="num">${fmtVal(tot.plan_v)}</td>
+          <td class="num">${fmtQty(tot.plan_q)}</td>
+          <td class="num">${fmtQty(tot.sa)}</td>
+          <td class="num">${fmtQty(tot.sb)}</td>
+          <td class="num">${fmtQty(tot.sc)}</td>
+          <td class="num">${tot.products}</td>
+          <td class="num">${tot.escs}</td>
+          <td></td>
+        </tr>
+      `;
+    }
+
+    const tbEsc = document.getElementById("tb-today-esc");
+    if (tbEsc) {
+      if (!escFiltered.length) {
+        tbEsc.innerHTML = `<tr><td colspan="12" class="center" style="padding:14px;color:var(--text-muted);">No morning meeting escalations logged for ${escHtml(dmy)}.</td></tr>`;
+      } else {
+        tbEsc.innerHTML = escFiltered.map((e: any) => {
+          const prio = String(e.Priority || "High");
+          const st = String(e.Status || "Escalated");
+          const stCls = st.replace(/\s+/g, "");
+          const idEsc = escHtml(e.Esc_ID).replace(/'/g, "\\'");
+          return `
+            <tr>
+              <td style="white-space:nowrap;">${escHtml(fmtDRDateDMY(e.Plan_Date))}</td>
+              <td><span class="dr-mf-pill ${drMFPillClass(e["Mini Factory"])}">${escHtml(e["Mini Factory"])}</span></td>
+              <td style="white-space:nowrap;"><strong>${escHtml(e["Product Number"] || "ALL")}</strong><div style="font-size:10px;color:var(--text-muted);">${escHtml(e["Product Name"] || "")}</div></td>
+              <td>${escHtml(e["Risk Category"] || "")}</td>
+              <td><span class="tp-prio-badge tp-prio-${escHtml(prio)}">${escHtml(prio)}</span></td>
+              <td class="wrap-cell" style="min-width:170px;">${escHtml(e["Issue / Bottleneck"] || "")}</td>
+              <td class="wrap-cell" style="min-width:170px;">${escHtml(e["Management Intervention"] || "")}</td>
+              <td>${escHtml(e["Escalated To"] || "")}</td>
+              <td>${escHtml(e["Action Owner"] || "")}</td>
+              <td style="white-space:nowrap;">${escHtml(e["Target Time"] || "")}</td>
+              <td><span class="tp-status-badge tp-st-${escHtml(stCls)}">${escHtml(st)}</span></td>
+              <td class="center">${canWrite ? `<button type="button" class="btn-xs" onclick="openEditTodayEscModal('${idEsc}')">Edit</button>` : "--"}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  function openNewTodayEscModal(level: string, mf: string, part: string, name: string) {
+    if (!canWriteDailyReport()) return;
+    const errEl = document.getElementById("tp-esc-err");
+    if (errEl) { errEl.className = "role-status-banner"; errEl.textContent = ""; }
+    const titleEl = document.getElementById("modal-tp-esc-title");
+    if (titleEl) titleEl.textContent = "Add Morning Meeting Escalation";
+    (document.getElementById("tp-esc-id") as HTMLInputElement).value = "";
+    (document.getElementById("tp-esc-level") as HTMLInputElement).value = level === "MF" ? "MF" : "PART";
+    (document.getElementById("tp-esc-date") as HTMLInputElement).value = STATE.todayPlanDate || DATA?.meta?.default_today_date || STATE.selectedDate || "";
+    const mfSel = document.getElementById("tp-esc-mf") as HTMLSelectElement;
+    const userMf = ["PRODUCTION_COORDINATOR", "MF_MANAGER"].includes(CURRENT_USER?.role) ? CURRENT_USER.assigned_mf : "";
+    mfSel.value = userMf || drNormMFName(mf || "MF1");
+    mfSel.disabled = Boolean(userMf);
+    (document.getElementById("tp-esc-part") as HTMLInputElement).value = part || "ALL";
+    (document.getElementById("tp-esc-pname") as HTMLInputElement).value = name || "";
+    (document.getElementById("tp-esc-risk") as HTMLSelectElement).value = "Material";
+    (document.getElementById("tp-esc-priority") as HTMLSelectElement).value = "High";
+    (document.getElementById("tp-esc-issue") as HTMLTextAreaElement).value = "";
+    (document.getElementById("tp-esc-intervention") as HTMLTextAreaElement).value = "";
+    (document.getElementById("tp-esc-to") as HTMLInputElement).value = "";
+    (document.getElementById("tp-esc-owner") as HTMLInputElement).value = "";
+    (document.getElementById("tp-esc-target") as HTMLInputElement).value = "";
+    (document.getElementById("tp-esc-status") as HTMLSelectElement).value = "Escalated";
+    const delBtn = document.getElementById("btn-del-tp-esc");
+    if (delBtn) delBtn.style.display = "none";
+    document.getElementById("modal-today-esc")?.classList.add("open");
+  }
+
+  function openEditTodayEscModal(escId: string) {
+    if (!canWriteDailyReport()) return;
+    const rec = (TODAY_ESC_LIST || []).find((e: any) => e.Esc_ID === escId);
+    if (!rec) return;
+    const errEl = document.getElementById("tp-esc-err");
+    if (errEl) { errEl.className = "role-status-banner"; errEl.textContent = ""; }
+    const titleEl = document.getElementById("modal-tp-esc-title");
+    if (titleEl) titleEl.textContent = "Edit Morning Meeting Escalation";
+    (document.getElementById("tp-esc-id") as HTMLInputElement).value = rec.Esc_ID;
+    (document.getElementById("tp-esc-level") as HTMLInputElement).value = rec.Level || "PART";
+    (document.getElementById("tp-esc-date") as HTMLInputElement).value = String(rec.Plan_Date || "").slice(0, 10);
+    const mfSel = document.getElementById("tp-esc-mf") as HTMLSelectElement;
+    const userMf = ["PRODUCTION_COORDINATOR", "MF_MANAGER"].includes(CURRENT_USER?.role) ? CURRENT_USER.assigned_mf : "";
+    mfSel.value = drNormMFName(rec["Mini Factory"] || "MF1");
+    mfSel.disabled = Boolean(userMf);
+    (document.getElementById("tp-esc-part") as HTMLInputElement).value = rec["Product Number"] || "ALL";
+    (document.getElementById("tp-esc-pname") as HTMLInputElement).value = rec["Product Name"] || "";
+    (document.getElementById("tp-esc-risk") as HTMLSelectElement).value = rec["Risk Category"] || "Material";
+    (document.getElementById("tp-esc-priority") as HTMLSelectElement).value = rec.Priority || "High";
+    (document.getElementById("tp-esc-issue") as HTMLTextAreaElement).value = rec["Issue / Bottleneck"] || "";
+    (document.getElementById("tp-esc-intervention") as HTMLTextAreaElement).value = rec["Management Intervention"] || "";
+    (document.getElementById("tp-esc-to") as HTMLInputElement).value = rec["Escalated To"] || "";
+    (document.getElementById("tp-esc-owner") as HTMLInputElement).value = rec["Action Owner"] || "";
+    (document.getElementById("tp-esc-target") as HTMLInputElement).value = rec["Target Time"] || "";
+    (document.getElementById("tp-esc-status") as HTMLSelectElement).value = rec.Status || "Escalated";
+    const delBtn = document.getElementById("btn-del-tp-esc");
+    const canDel = ["DATA_ADMIN", "PLANT_HEAD", "PRODUCTION_COORDINATOR", "MF_MANAGER"].includes(CURRENT_USER?.role || "");
+    if (delBtn) delBtn.style.display = canDel ? "" : "none";
+    document.getElementById("modal-today-esc")?.classList.add("open");
+  }
+
+  function closeTodayEscModal() {
+    document.getElementById("modal-today-esc")?.classList.remove("open");
+  }
+
+  async function saveTodayEscModal() {
+    if (!canWriteDailyReport()) return;
+    const errEl = document.getElementById("tp-esc-err");
+    const payload = {
+      period: STATE.periodYm,
+      Esc_ID: (document.getElementById("tp-esc-id") as HTMLInputElement).value.trim(),
+      Plan_Date: (document.getElementById("tp-esc-date") as HTMLInputElement).value.trim(),
+      Level: (document.getElementById("tp-esc-level") as HTMLInputElement).value.trim() || "PART",
+      "Mini Factory": (document.getElementById("tp-esc-mf") as HTMLSelectElement).value,
+      "Product Number": (document.getElementById("tp-esc-part") as HTMLInputElement).value.trim() || "ALL",
+      "Product Name": (document.getElementById("tp-esc-pname") as HTMLInputElement).value.trim(),
+      "Risk Category": (document.getElementById("tp-esc-risk") as HTMLSelectElement).value,
+      Priority: (document.getElementById("tp-esc-priority") as HTMLSelectElement).value,
+      "Issue / Bottleneck": (document.getElementById("tp-esc-issue") as HTMLTextAreaElement).value.trim(),
+      "Management Intervention": (document.getElementById("tp-esc-intervention") as HTMLTextAreaElement).value.trim(),
+      "Escalated To": (document.getElementById("tp-esc-to") as HTMLInputElement).value.trim(),
+      "Action Owner": (document.getElementById("tp-esc-owner") as HTMLInputElement).value.trim(),
+      "Target Time": (document.getElementById("tp-esc-target") as HTMLInputElement).value.trim(),
+      Status: (document.getElementById("tp-esc-status") as HTMLSelectElement).value,
+    };
+    if (!payload.Plan_Date || !payload["Issue / Bottleneck"]) {
+      if (errEl) { errEl.className = "role-status-banner err"; errEl.textContent = "Plan Date and Issue / Bottleneck are required."; }
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/save_today_esc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || !j.ok) {
+        if (errEl) { errEl.className = "role-status-banner err"; errEl.textContent = j.error || "Could not save escalation."; }
+        return;
+      }
+      if (j.payload) applyFreshPayload(j.payload);
+      else if (Array.isArray(j.today_escalations)) { TODAY_ESC_LIST = j.today_escalations; renderTodayPlanSection(); }
+      closeTodayEscModal();
+    } catch (e: any) {
+      if (errEl) { errEl.className = "role-status-banner err"; errEl.textContent = e?.message || "Connection error."; }
+    }
+  }
+
+  async function deleteTodayEscModal() {
+    const escId = (document.getElementById("tp-esc-id") as HTMLInputElement).value.trim();
+    if (!escId) return;
+    const errEl = document.getElementById("tp-esc-err");
+    try {
+      const res = await apiFetch("/api/delete_today_esc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ period: STATE.periodYm, Esc_ID: escId }),
+      });
+      const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || !j.ok) {
+        if (errEl) { errEl.className = "role-status-banner err"; errEl.textContent = j.error || "Could not delete escalation."; }
+        return;
+      }
+      if (j.payload) applyFreshPayload(j.payload);
+      else if (Array.isArray(j.today_escalations)) { TODAY_ESC_LIST = j.today_escalations; renderTodayPlanSection(); }
+      closeTodayEscModal();
+    } catch (e: any) {
+      if (errEl) { errEl.className = "role-status-banner err"; errEl.textContent = e?.message || "Connection error."; }
+    }
+  }
+
+  function exportTodayPlanCSV() {
+    const { dmy, blocks } = buildTodayPlanData();
+    const rows = [["Plan Date", "MiniFactory", "Product No.", "Product Name", "Line", "Shift A", "Shift B", "Shift C", "Total Qty", "Plan Value"]];
+    blocks.forEach((b: any) => {
+      b.items.forEach((it: any) => {
+        rows.push([dmy, b.mf, it.part, it.name, it.line, it.sa.toFixed(0), it.sb.toFixed(0), it.sc.toFixed(0), it.qty.toFixed(0), b.is_mach ? "" : it.val.toFixed(2)]);
+      });
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Today_Production_Plan_${dmy}.csv`;
+    a.click();
+  }
+
+  function exportTodayEscCSV() {
+    const { dmy, escFiltered } = buildTodayPlanData();
+    const rows = [["Plan Date", "MiniFactory", "Part #", "Product Name", "Risk", "Priority", "Issue / Bottleneck", "Management Intervention", "Escalated To", "Owner", "Target Time", "Status"]];
+    escFiltered.forEach((e: any) => {
+      rows.push([fmtDRDateDMY(e.Plan_Date), e["Mini Factory"], e["Product Number"], e["Product Name"], e["Risk Category"], e.Priority, e["Issue / Bottleneck"], e["Management Intervention"], e["Escalated To"], e["Action Owner"], e["Target Time"], e.Status]);
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Morning_Escalations_${dmy}.csv`;
+    a.click();
+  }
+
+  // ---- TAB 10: SHIFT-LEVEL PLAN VS ACTUAL (A / B / C) ----
+  function setShiftReportMode(mode: string) {
+    STATE.shMode = mode === "MTD" ? "MTD" : "DAY";
+    document.getElementById("btn-sh-day")?.classList.toggle("active", STATE.shMode === "DAY");
+    document.getElementById("btn-sh-mtd")?.classList.toggle("active", STATE.shMode === "MTD");
+    renderShiftReportTab();
+  }
+
+  function setShiftReportUnit(unit: string) {
+    STATE.shUnit = unit === "VAL" ? "VAL" : "QTY";
+    document.getElementById("btn-sh-qty")?.classList.toggle("active", STATE.shUnit === "QTY");
+    document.getElementById("btn-sh-val")?.classList.toggle("active", STATE.shUnit === "VAL");
+    renderShiftReportTab();
+  }
+
+  function setShiftFilter(sh: string) {
+    STATE.shFilter = sh || "ALL";
+    ["ALL", "A", "B", "C"].forEach((k) => {
+      const b = document.getElementById("btn-sh-flt-" + k);
+      if (!b) return;
+      b.className = "sh-pill-btn";
+      if (STATE.shFilter === k) b.classList.add(k === "ALL" ? "active" : "active-" + k);
+    });
+    renderShiftReportTab();
+  }
+
+  function toggleShiftReportActiveOnly(checked: boolean) {
+    STATE.shActiveOnly = Boolean(checked);
+    renderShiftReportTab();
+  }
+
+  function toggleShiftReportNegOnly(checked: boolean) {
+    STATE.shNegOnly = Boolean(checked);
+    const chk = document.getElementById("chk-sh-neg") as HTMLInputElement | null;
+    if (chk) chk.checked = STATE.shNegOnly;
+    renderShiftReportTab();
+  }
+
+  function toggleShiftReportMF(key: string) {
+    const idx = STATE.shExpanded.indexOf(key);
+    if (idx >= 0) STATE.shExpanded.splice(idx, 1);
+    else STATE.shExpanded.push(key);
+    renderShiftReportTab();
+  }
+
+  function expandCollapseShiftReport(open: boolean) {
+    if (!open) {
+      STATE.shExpanded = [];
+      renderShiftReportTab();
+      return;
+    }
+    const res = buildShiftReportData();
+    STATE.shExpanded = res.blocks.map((b: any) => b.key);
+    renderShiftReportTab();
+  }
+
+  function toggleShiftReportPresentMode() {
+    const pnl = document.getElementById("pnl-shift-report");
+    const btn = document.getElementById("btn-sh-present");
+    if (!pnl) return;
+    const isNow = !pnl.classList.contains("dr-present-mode");
+    pnl.classList.toggle("dr-present-mode", isNow);
+    if (btn) {
+      btn.textContent = isNow ? "✕ Exit Present" : "🖥️ Present View";
+      btn.classList.toggle("btn-present-active", isNow);
+    }
+    setTimeout(() => renderShiftReportTab(), 30);
+  }
+
+  function exitShiftReportPresentMode() {
+    const pnl = document.getElementById("pnl-shift-report");
+    const btn = document.getElementById("btn-sh-present");
+    if (pnl && pnl.classList.contains("dr-present-mode")) {
+      pnl.classList.remove("dr-present-mode");
+      if (btn) {
+        btn.textContent = "🖥️ Present View";
+        btn.classList.remove("btn-present-active");
+      }
+    }
+  }
+
+  function buildShiftReportData() {
+    const selDate = STATE.selectedDate || DATA?.meta?.default_ref_date || "";
+    const calDates = (DATA?.meta?.calendar || []).map((c: any) => c.date).filter((d: string) => !selDate || d <= selDate);
+    const datesToUse = STATE.shMode === "MTD"
+      ? (calDates.length ? calDates : (selDate ? [selDate] : []))
+      : (selDate ? [selDate] : (calDates.length ? [calDates[calDates.length - 1]] : []));
+    const dateSet = new Set(datesToUse);
+    const scopeLabel = STATE.shMode === "MTD" ? `MTD (${fmtDRDateDMY(selDate)})` : fmtDRDateDMY(selDate);
+
+    const evAgg: Record<string, any> = {};
+    (DATA?.daily_events || []).forEach((ev: any) => {
+      if (!dateSet.has(ev.date)) return;
+      if (!evAgg[ev.part]) evAgg[ev.part] = { pa: 0, pb: 0, pc: 0, pt: 0, aa: 0, ab: 0, ac: 0, at: 0 };
+      const g = evAgg[ev.part];
+      const sa = Number(ev.shift_a || 0);
+      const sb = Number(ev.shift_b || 0);
+      const sc = Number(ev.shift_c || 0);
+      const pTot = Number(ev.sheet_plan_q ?? ev.plan_q ?? 0);
+      g.pa += sa; g.pb += sb; g.pc += sc; g.pt += (pTot > 0 ? pTot : (sa + sb + sc));
+      g.aa += Number(ev.act_shift_a || 0);
+      g.ab += Number(ev.act_shift_b || 0);
+      g.ac += Number(ev.act_shift_c || 0);
+      g.at += Number(ev.act_q || 0);
+    });
+
+    const q = ((document.getElementById("inp-sh-search") as HTMLInputElement | null)?.value || "").trim().toLowerCase();
+    const emptyT = () => ({
+      pa_q: 0, pb_q: 0, pc_q: 0, pt_q: 0, aa_q: 0, ab_q: 0, ac_q: 0, at_q: 0,
+      pa_v: 0, pb_v: 0, pc_v: 0, pt_v: 0, aa_v: 0, ab_v: 0, ac_v: 0, at_v: 0,
+    });
+
+    const mfBuckets: Record<string, any> = {};
+    ["MF1", "MF2", "MF3", "Machining"].forEach((m) => {
+      if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
+      mfBuckets[m] = { key: `SH::${STATE.shMode}::${selDate}::${m}`, mf: m, raw_mf: m, is_mach: m === "Machining", dmy: scopeLabel, ...emptyT(), items: [] as any[], total_active_count: 0 };
+    });
+
+    (DATA?.products || []).filter((p: any) => matchesMFAndLine(p.mf, p.line)).forEach((p: any) => {
+      const m = drNormMFName(p.mf);
+      if (!mfBuckets[m]) {
+        if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
+        mfBuckets[m] = { key: `SH::${STATE.shMode}::${selDate}::${m}`, mf: m, raw_mf: p.mf || m, is_mach: isMachiningMF(m), dmy: scopeLabel, ...emptyT(), items: [] as any[], total_active_count: 0 };
+      }
+      const b = mfBuckets[m];
+      if (q && !`${m} ${p.part} ${p.name} ${p.line || ""}`.toLowerCase().includes(q)) return;
+
+      const ev = evAgg[p.part] || { pa: 0, pb: 0, pc: 0, pt: 0, aa: 0, ab: 0, ac: 0, at: 0 };
+      const pr = b.is_mach ? 0 : Number(p.unit_price || 0);
+      b.pa_q += ev.pa; b.pb_q += ev.pb; b.pc_q += ev.pc; b.pt_q += ev.pt;
+      b.aa_q += ev.aa; b.ab_q += ev.ab; b.ac_q += ev.ac; b.at_q += ev.at;
+      b.pa_v += ev.pa * pr; b.pb_v += ev.pb * pr; b.pc_v += ev.pc * pr; b.pt_v += ev.pt * pr;
+      b.aa_v += ev.aa * pr; b.ab_v += ev.ab * pr; b.ac_v += ev.ac * pr; b.at_v += ev.at * pr;
+
+      const hasAct = ev.pa > 0 || ev.pb > 0 || ev.pc > 0 || ev.pt > 0 || ev.aa !== 0 || ev.ab !== 0 || ev.ac !== 0 || ev.at !== 0;
+      if (!STATE.shActiveOnly || hasAct) {
+        b.total_active_count++;
+        const shF = STATE.shFilter || "ALL";
+        const isNeg = shF === "A" ? (ev.aa - ev.pa < -0.001)
+          : (shF === "B" ? (ev.ab - ev.pb < -0.001)
+          : (shF === "C" ? (ev.ac - ev.pc < -0.001)
+          : (ev.at - ev.pt < -0.001 || ev.aa - ev.pa < -0.001 || ev.ab - ev.pb < -0.001 || ev.ac - ev.pc < -0.001)));
+        if (!STATE.shNegOnly || isNeg) {
+          b.items.push({
+            key: p.key, part: p.part, name: p.name, line: p.line || "", price: pr,
+            pa_q: ev.pa, pb_q: ev.pb, pc_q: ev.pc, pt_q: ev.pt,
+            aa_q: ev.aa, ab_q: ev.ab, ac_q: ev.ac, at_q: ev.at,
+            pa_v: ev.pa * pr, pb_v: ev.pb * pr, pc_v: ev.pc * pr, pt_v: ev.pt * pr,
+            aa_v: ev.aa * pr, ab_v: ev.ab * pr, ac_v: ev.ac * pr, at_v: ev.at * pr,
+            devs: getV40Product4MDevs(m, p.part, p.key, selDate, "OPEN"),
+          });
+        }
+      }
+    });
+
+    const blocks = Object.values(mfBuckets);
+    const plant = emptyT();
+    blocks.forEach((b: any) => {
+      (Object.keys(plant) as Array<keyof typeof plant>).forEach((k) => {
+        plant[k] += b[k];
+      });
+    });
+    return { scopeLabel, blocks, plant };
+  }
+
+  function drawShiftCompareSVG(containerId: string, plant: any, isVal: boolean) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    const width = Math.max(360, el.clientWidth || 540);
+    const height = 228;
+    const padL = 56, padR = 20, padT = 26, padB = 38;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    const groups = [
+      { label: "Shift A", p: isVal ? plant.pa_v : plant.pa_q, a: isVal ? plant.aa_v : plant.aa_q, col: "#1d4ed8" },
+      { label: "Shift B", p: isVal ? plant.pb_v : plant.pb_q, a: isVal ? plant.ab_v : plant.ab_q, col: "#0f766e" },
+      { label: "Shift C", p: isVal ? plant.pc_v : plant.pc_q, a: isVal ? plant.ac_v : plant.ac_q, col: "#7c3aed" },
+      { label: "24-Hr Total", p: isVal ? plant.pt_v : plant.pt_q, a: isVal ? plant.at_v : plant.at_q, col: "#17365d" },
+    ];
+    const rawMax = Math.max(0.01, ...groups.flatMap((g) => [g.p, g.a]));
+    const axis = computeNiceAxis(rawMax, 4, true);
+    const yMax = axis.axisMax > 0 ? axis.axisMax : 1;
+    const yOf = (v: number) => padT + plotH - (Math.max(0, v) / yMax) * plotH;
+    const fmtShort = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
+
+    let grid = "";
+    for (let i = 0; i <= axis.intervals; i++) {
+      const tickVal = axis.step * i;
+      const y = yOf(tickVal);
+      grid += `<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3,3" stroke-width="1"/>`;
+      grid += `<text x="${padL - 7}" y="${y + 4}" text-anchor="end" font-size="10" fill="var(--text-muted)" font-weight="700">${escHtml(fmtAxisTick(tickVal, axis.step))}</text>`;
+    }
+
+    const grpW = plotW / groups.length;
+    const barW = Math.min(34, grpW * 0.28);
+    let bars = "";
+    groups.forEach((g, idx) => {
+      const cx = padL + grpW * idx + grpW / 2;
+      const px = cx - barW - 3;
+      const ax = cx + 3;
+      const py = yOf(g.p);
+      const ay = yOf(g.a);
+      bars += `<rect x="${px}" y="${py}" width="${barW}" height="${Math.max(0, padT + plotH - py)}" rx="3" fill="#94a3b8"/>`;
+      bars += `<text x="${px + barW / 2}" y="${Math.max(padT + 9, py - 4)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="var(--text-muted)">${escHtml(fmtShort(g.p))}</text>`;
+      bars += `<rect x="${ax}" y="${ay}" width="${barW}" height="${Math.max(0, padT + plotH - ay)}" rx="3" fill="${g.col}"/>`;
+      bars += `<text x="${ax + barW / 2}" y="${Math.max(padT + 9, ay - 4)}" text-anchor="middle" font-size="9.5" font-weight="800" fill="${g.col}">${escHtml(fmtShort(g.a))}</text>`;
+      bars += `<text x="${cx}" y="${height - 14}" text-anchor="middle" font-size="10.5" font-weight="800" fill="var(--text-main)">${escHtml(g.label)}</text>`;
+    });
+
+    el.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="${padL}" y="5" width="10" height="10" rx="2" fill="#94a3b8"/><text x="${padL + 14}" y="14" font-size="10" font-weight="700" fill="var(--text-muted)">Plan</text>
+      <rect x="${padL + 56}" y="5" width="10" height="10" rx="2" fill="#1d4ed8"/><text x="${padL + 70}" y="14" font-size="10" font-weight="700" fill="var(--text-main)">Actual (${isVal ? escHtml(scaleUnitLabel()) : "Qty"})</text>
+      ${grid}
+      ${bars}
+    </svg>`;
+  }
+
+  function renderShiftReportTab() {
+    if (!DATA || getViewAccess(CURRENT_USER, "shift-report") === "N") return;
+    const { scopeLabel, blocks, plant } = buildShiftReportData();
+    const isVal = STATE.shUnit === "VAL";
+    const fmtM = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
+    const shF = STATE.shFilter || "ALL";
+
+    const badge = document.getElementById("sh-scope-badge");
+    if (badge) badge.textContent = scopeLabel;
+    const tzBadge = document.getElementById("sh-tz-meta");
+    if (tzBadge) {
+      const tz = DATA?.meta?.tz_info;
+      tzBadge.textContent = tz?.used_time_shift
+        ? `${tz.tz_source} • Shift Day ${tz.shift_day_start} IST • ${tz.shifted_rows}/${tz.total_rows} shifted`
+        : "Auto Germany CET/CEST → IST • Shift Day 07:30 IST (No Entered at time column in MB51)";
+    }
+
+    const kpi = document.getElementById("sh-kpi-row");
+    if (kpi) {
+      const cards = [
+        { lbl: "Shift A (07:30–16:00)", p: isVal ? plant.pa_v : plant.pa_q, a: isVal ? plant.aa_v : plant.aa_q, col: "#1d4ed8" },
+        { lbl: "Shift B (16:00–00:30)", p: isVal ? plant.pb_v : plant.pb_q, a: isVal ? plant.ab_v : plant.ab_q, col: "#0f766e" },
+        { lbl: "Shift C (00:30–07:30)", p: isVal ? plant.pc_v : plant.pc_q, a: isVal ? plant.ac_v : plant.ac_q, col: "#7c3aed" },
+        { lbl: "24-Hr Day Total", p: isVal ? plant.pt_v : plant.pt_q, a: isVal ? plant.at_v : plant.at_q, col: "#17365d" },
+      ];
+      kpi.innerHTML = cards.map((c) => {
+        const d = c.a - c.p;
+        const ach = c.p > 0 ? (c.a / c.p) * 100 : (c.a > 0 ? 100 : 0);
+        return `
+          <div class="dr-kpi-card" style="border-left-color:${c.col};">
+            <div class="dr-kpi-lbl">${escHtml(c.lbl)}</div>
+            <div class="dr-kpi-val">${fmtM(c.a)}</div>
+            <div class="dr-kpi-sub" style="color:${d < 0 ? "var(--red)" : "var(--green)"};">Plan ${fmtM(c.p)} • Δ ${d >= 0 ? "+" : ""}${fmtM(d)} (${ach.toFixed(1)}%)</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const tbSum = document.getElementById("tb-sh-summary");
+    const tfSum = document.getElementById("tf-sh-summary");
+    if (tbSum && tfSum) {
+      const sRows = [
+        { k: "A", lbl: "Shift A (07:30–16:00)", pv: plant.pa_v, av: plant.aa_v, pq: plant.pa_q, aq: plant.aa_q },
+        { k: "B", lbl: "Shift B (16:00–00:30)", pv: plant.pb_v, av: plant.ab_v, pq: plant.pb_q, aq: plant.ab_q },
+        { k: "C", lbl: "Shift C (00:30–07:30)", pv: plant.pc_v, av: plant.ac_v, pq: plant.pc_q, aq: plant.ac_q },
+      ];
+      tbSum.innerHTML = sRows.map((sr) => {
+        const dq = sr.aq - sr.pq;
+        const ach = sr.pq > 0 ? (sr.aq / sr.pq) * 100 : (sr.aq > 0 ? 100 : 0);
+        const share = plant.at_q > 0 ? (sr.aq / plant.at_q) * 100 : 0;
+        return `
+          <tr>
+            <td><span class="sh-badge sh-${sr.k}">${escHtml(sr.lbl)}</span></td>
+            <td class="num">${fmtVal(sr.pv)}</td><td class="num" style="font-weight:700;">${fmtVal(sr.av)}</td>
+            <td class="num">${fmtQty(sr.pq)}</td><td class="num" style="font-weight:700;">${fmtQty(sr.aq)}</td>
+            <td class="num" style="color:${dq < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${dq >= 0 ? "+" : ""}${fmtQty(dq)}</td>
+            <td class="num"><span class="pill ${ach >= 95 ? "green" : (ach >= 80 ? "amber" : "red")}">${ach.toFixed(1)}%</span></td>
+            <td class="num" style="font-weight:700;">${share.toFixed(1)}%</td>
+          </tr>
+        `;
+      }).join("");
+      const totDQ = plant.at_q - plant.pt_q;
+      const totAch = plant.pt_q > 0 ? (plant.at_q / plant.pt_q) * 100 : (plant.at_q > 0 ? 100 : 0);
+      tfSum.innerHTML = `
+        <tr>
+          <td><span class="sh-badge sh-TOT">24-HR TOTAL</span></td>
+          <td class="num">${fmtVal(plant.pt_v)}</td><td class="num">${fmtVal(plant.at_v)}</td>
+          <td class="num">${fmtQty(plant.pt_q)}</td><td class="num">${fmtQty(plant.at_q)}</td>
+          <td class="num" style="color:${totDQ < 0 ? "var(--red)" : "var(--green)"};">${totDQ >= 0 ? "+" : ""}${fmtQty(totDQ)}</td>
+          <td class="num">${totAch.toFixed(1)}%</td><td class="num">100%</td>
+        </tr>
+      `;
+    }
+
+    drawShiftCompareSVG("chart-shift-compare", plant, isVal);
+
+    const th = document.getElementById("th-shift-matrix");
+    const tb = document.getElementById("tb-shift-matrix");
+    const tf = document.getElementById("tf-shift-matrix");
+    if (!th || !tb || !tf) return;
+    const canAdd4M = canDoAction("A5");
+
+    if (shF === "ALL") {
+      th.innerHTML = `
+        <tr class="sh-grp-hdr">
+          <th rowspan="2" style="background:#17365d;vertical-align:middle;">Date</th>
+          <th rowspan="2" style="background:#17365d;vertical-align:middle;">MiniFactory</th>
+          <th colspan="4" style="background:#1d4ed8;">Shift A (07:30–16:00)</th>
+          <th colspan="4" style="background:#0f766e;">Shift B (16:00–00:30)</th>
+          <th colspan="4" style="background:#7c3aed;">Shift C (00:30–07:30)</th>
+          <th colspan="4" style="background:#17365d;">24-Hr Day Total</th>
+        </tr>
+        <tr class="sh-sub-hdr">
+          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th><th class="num">Ach%</th>
+          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th><th class="num">Ach%</th>
+          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th><th class="num">Ach%</th>
+          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th><th class="num">Ach%</th>
+        </tr>
+      `;
+      const quad = (pv: number, av: number, hide: boolean) => {
+        if (hide) return `<td class="num sh-sep-l">--</td><td class="num">--</td><td class="num">--</td><td class="num">--</td>`;
+        const d = av - pv;
+        const ach = pv > 0 ? (av / pv) * 100 : (av > 0 ? 100 : 0);
+        return `
+          <td class="num sh-sep-l" style="color:var(--blue);font-weight:700;">${fmtM(pv)}</td>
+          <td class="num" style="font-weight:800;">${fmtM(av)}</td>
+          <td class="num" style="color:${d < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${d >= 0 ? "+" : ""}${fmtM(d)}</td>
+          <td class="num"><span class="pill ${ach >= 95 ? "green" : (ach >= 80 ? "amber" : "red")}">${ach.toFixed(0)}%</span></td>
+        `;
+      };
+      let html = "";
+      blocks.forEach((b: any) => {
+        const hideV = isVal && b.is_mach;
+        const isOpen = STATE.shExpanded.includes(b.key);
+        const keyEsc = escHtml(b.key).replace(/'/g, "\\'");
+        const mfEsc = escHtml(b.raw_mf || b.mf).replace(/'/g, "\\'");
+        html += `
+          <tr class="dr-mf-row ${isOpen ? "dr-expanded-row" : ""}" onclick="toggleShiftReportMF('${keyEsc}')">
+            <td style="font-weight:700;white-space:nowrap;">${escHtml(b.dmy)}</td>
+            <td class="dr-mf-cell"><span class="dr-toggle-icon">${isOpen ? "▾" : "▸"}</span><span class="dr-mf-pill ${drMFPillClass(b.mf)}">${escHtml(b.mf)}</span> <span style="font-size:9.5px;color:var(--text-muted);">(${b.items.length})</span></td>
+            ${quad(isVal ? b.pa_v : b.pa_q, isVal ? b.aa_v : b.aa_q, hideV)}
+            ${quad(isVal ? b.pb_v : b.pb_q, isVal ? b.ab_v : b.ab_q, hideV)}
+            ${quad(isVal ? b.pc_v : b.pc_q, isVal ? b.ac_v : b.ac_q, hideV)}
+            ${quad(isVal ? b.pt_v : b.pt_q, isVal ? b.at_v : b.at_q, hideV)}
+          </tr>
+        `;
+        if (isOpen) {
+          const trip = (pv: number, av: number) => {
+            if (hideV) return `<td class="num sh-sep-l">--</td><td class="num">--</td><td class="num">--</td>`;
+            const dl = av - pv;
+            return `<td class="num sh-sep-l">${fmtM(pv)}</td><td class="num" style="font-weight:700;">${fmtM(av)}</td><td class="num" style="color:${dl < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${dl >= 0 ? "+" : ""}${fmtM(dl)}</td>`;
+          };
+          const inner = b.items.length
+            ? b.items.map((it: any) => {
+                const tp = isVal ? it.pt_v : it.pt_q, ta = isVal ? it.at_v : it.at_q;
+                const tach = tp > 0 ? (ta / tp) * 100 : (ta > 0 ? 100 : 0);
+                const d0 = it.devs?.[0];
+                const dHtml = d0 ? `<span class="m4-badge m4-${escHtml(d0["4M Category"] || "Machine")}">${escHtml(d0["4M Category"] || "")}</span> ${escHtml(String(d0["Issues"] || "").slice(0, 48))}` : `<span style="color:var(--text-muted);">--</span>`;
+                const pkEsc = escHtml(it.key || `PART::${b.raw_mf}::${it.part}`).replace(/'/g, "\\'");
+                const pNoEsc = escHtml(it.part).replace(/'/g, "\\'");
+                const pNmEsc = escHtml(it.name).replace(/'/g, "\\'");
+                return `
+                  <tr>
+                    <td style="font-weight:800;color:var(--blue);white-space:nowrap;">${escHtml(it.part)}</td>
+                    <td style="min-width:130px;">${escHtml(it.name)}</td>
+                    ${trip(isVal ? it.pa_v : it.pa_q, isVal ? it.aa_v : it.aa_q)}
+                    ${trip(isVal ? it.pb_v : it.pb_q, isVal ? it.ab_v : it.ab_q)}
+                    ${trip(isVal ? it.pc_v : it.pc_q, isVal ? it.ac_v : it.ac_q)}
+                    ${trip(tp, ta)}
+                    <td class="num"><span class="pill ${tach >= 95 ? "green" : (tach >= 80 ? "amber" : "red")}">${tach.toFixed(0)}%</span></td>
+                    <td class="wrap-cell" style="min-width:130px;">${dHtml}</td>
+                    <td class="center">${canAdd4M ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}')">+4M</button>` : "--"}</td>
+                  </tr>
+                `;
+              }).join("")
+            : `<tr><td colspan="17" class="center" style="padding:10px;color:var(--text-muted);">No matching shift products for ${escHtml(b.mf)}.</td></tr>`;
+          html += `
+            <tr class="dr-drill-wrap">
+              <td colspan="18">
+                <div class="dr-drill-inner">
+                  <div class="dr-drill-sec-hdr">
+                    <span>${escHtml(b.mf)} — Product Shift Plan vs Actual (${escHtml(b.dmy)})</span>
+                    <span class="pill blue">${b.items.length} Products</span>
+                  </div>
+                  <div class="dr-tbl-wrap">
+                    <table class="data-grid">
+                      <thead>
+                        <tr>
+                          <th rowspan="2">Part #</th><th rowspan="2">Product Name</th>
+                          <th colspan="3" class="center sh-sep-l" style="background:#1d4ed8;color:#fff;">Shift A</th>
+                          <th colspan="3" class="center sh-sep-l" style="background:#0f766e;color:#fff;">Shift B</th>
+                          <th colspan="3" class="center sh-sep-l" style="background:#7c3aed;color:#fff;">Shift C</th>
+                          <th colspan="4" class="center sh-sep-l" style="background:#17365d;color:#fff;">24-Hr Total</th>
+                          <th rowspan="2">4M Issue</th><th rowspan="2" class="center">+4M</th>
+                        </tr>
+                        <tr>
+                          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th>
+                          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th>
+                          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th>
+                          <th class="num sh-sep-l">Plan</th><th class="num">Act</th><th class="num">Δ</th><th class="num">Ach%</th>
+                        </tr>
+                      </thead>
+                      <tbody>${inner}</tbody>
+                    </table>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          `;
+        }
+      });
+      tb.innerHTML = html;
+      tf.innerHTML = `
+        <tr>
+          <td>${escHtml(scopeLabel)}</td><td>TOTAL</td>
+          ${quad(isVal ? plant.pa_v : plant.pa_q, isVal ? plant.aa_v : plant.aa_q, false)}
+          ${quad(isVal ? plant.pb_v : plant.pb_q, isVal ? plant.ab_v : plant.ab_q, false)}
+          ${quad(isVal ? plant.pc_v : plant.pc_q, isVal ? plant.ac_v : plant.ac_q, false)}
+          ${quad(isVal ? plant.pt_v : plant.pt_q, isVal ? plant.at_v : plant.at_q, false)}
+        </tr>
+      `;
+    } else {
+      const lk = shF.toLowerCase();
+      const shTitle = shF === "A" ? "Shift A (07:30–16:00)" : (shF === "B" ? "Shift B (16:00–00:30)" : "Shift C (00:30–07:30)");
+      const shBg = shF === "A" ? "#1d4ed8" : (shF === "B" ? "#0f766e" : "#7c3aed");
+      th.innerHTML = `
+        <tr>
+          <th style="background:${shBg};color:#fff;">Date</th>
+          <th style="background:${shBg};color:#fff;">MiniFactory</th>
+          <th style="background:${shBg};color:#fff;">Shift</th>
+          <th class="num" style="background:${shBg};color:#fff;">Plan (Val)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Actual (Val)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Delta (Val)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Plan (Qty)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Actual (Qty)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Delta (Qty)</th>
+          <th class="num" style="background:${shBg};color:#fff;">Ach%</th>
+        </tr>
+      `;
+      let html = "";
+      blocks.forEach((b: any) => {
+        const pv = b["p" + lk + "_v"], av = b["a" + lk + "_v"], dv = av - pv;
+        const pq = b["p" + lk + "_q"], aq = b["a" + lk + "_q"], dq = aq - pq;
+        const ach = (isVal && !b.is_mach) ? (pv > 0 ? (av / pv) * 100 : (av > 0 ? 100 : 0)) : (pq > 0 ? (aq / pq) * 100 : (aq > 0 ? 100 : 0));
+        const isOpen = STATE.shExpanded.includes(b.key);
+        const keyEsc = escHtml(b.key).replace(/'/g, "\\'");
+        const mfEsc = escHtml(b.raw_mf || b.mf).replace(/'/g, "\\'");
+        html += `
+          <tr class="dr-mf-row ${isOpen ? "dr-expanded-row" : ""}" onclick="toggleShiftReportMF('${keyEsc}')">
+            <td style="font-weight:700;">${escHtml(b.dmy)}</td>
+            <td class="dr-mf-cell"><span class="dr-toggle-icon">${isOpen ? "▾" : "▸"}</span><span class="dr-mf-pill ${drMFPillClass(b.mf)}">${escHtml(b.mf)}</span></td>
+            <td><span class="sh-badge sh-${shF}">${escHtml(shTitle)}</span></td>
+            <td class="num">${b.is_mach ? "--" : fmtVal(pv)}</td>
+            <td class="num" style="font-weight:800;">${b.is_mach ? "--" : fmtVal(av)}</td>
+            <td class="num" style="color:${b.is_mach ? "var(--text-muted)" : (dv < 0 ? "var(--red)" : "var(--green)")};font-weight:800;">${b.is_mach ? "--" : ((dv >= 0 ? "+" : "") + fmtVal(dv))}</td>
+            <td class="num">${fmtQty(pq)}</td>
+            <td class="num" style="font-weight:800;">${fmtQty(aq)}</td>
+            <td class="num" style="color:${dq < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${dq >= 0 ? "+" : ""}${fmtQty(dq)}</td>
+            <td class="num"><span class="pill ${ach >= 95 ? "green" : (ach >= 80 ? "amber" : "red")}">${ach.toFixed(1)}%</span></td>
+          </tr>
+        `;
+        if (isOpen) {
+          const shItems = b.items.filter((it: any) => !STATE.shActiveOnly || it["p" + lk + "_q"] > 0 || it["a" + lk + "_q"] !== 0);
+          const inner = shItems.length
+            ? shItems.map((it: any) => {
+                const ipv = it["p" + lk + "_v"], iav = it["a" + lk + "_v"], idv = iav - ipv;
+                const ipq = it["p" + lk + "_q"], iaq = it["a" + lk + "_q"], idq = iaq - ipq;
+                const iach = ipq > 0 ? (iaq / ipq) * 100 : (iaq > 0 ? 100 : 0);
+                const pkEsc = escHtml(it.key || `PART::${b.raw_mf}::${it.part}`).replace(/'/g, "\\'");
+                const pNoEsc = escHtml(it.part).replace(/'/g, "\\'");
+                const pNmEsc = escHtml(it.name).replace(/'/g, "\\'");
+                return `
+                  <tr>
+                    <td style="font-weight:800;color:var(--blue);">${escHtml(it.part)}</td>
+                    <td>${escHtml(it.name)}</td>
+                    <td class="num">${b.is_mach ? "--" : fmtVal(ipv)}</td>
+                    <td class="num" style="font-weight:700;">${b.is_mach ? "--" : fmtVal(iav)}</td>
+                    <td class="num" style="color:${b.is_mach ? "var(--text-muted)" : (idv < 0 ? "var(--red)" : "var(--green)")};font-weight:800;">${b.is_mach ? "--" : ((idv >= 0 ? "+" : "") + fmtVal(idv))}</td>
+                    <td class="num">${fmtQty(ipq)}</td>
+                    <td class="num" style="font-weight:700;">${fmtQty(iaq)}</td>
+                    <td class="num" style="color:${idq < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${idq >= 0 ? "+" : ""}${fmtQty(idq)}</td>
+                    <td class="num"><span class="pill ${iach >= 95 ? "green" : (iach >= 80 ? "amber" : "red")}">${iach.toFixed(1)}%</span></td>
+                    <td class="center">${canAdd4M ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}')">+4M</button>` : "--"}</td>
+                  </tr>
+                `;
+              }).join("")
+            : `<tr><td colspan="10" class="center" style="padding:10px;color:var(--text-muted);">No active products in ${escHtml(shTitle)}.</td></tr>`;
+          html += `<tr class="dr-drill-wrap"><td colspan="10"><div class="dr-drill-inner"><div class="dr-drill-sec-hdr"><span>${escHtml(b.mf)} — ${escHtml(shTitle)} Products</span><span class="pill blue">${shItems.length} Products</span></div><div class="dr-tbl-wrap"><table class="data-grid"><thead><tr><th>Part #</th><th>Name</th><th class="num">Plan Val</th><th class="num">Act Val</th><th class="num">Δ Val</th><th class="num">Plan Qty</th><th class="num">Act Qty</th><th class="num">Δ Qty</th><th class="num">Ach%</th><th class="center">+4M</th></tr></thead><tbody>${inner}</tbody></table></div></div></td></tr>`;
+        }
+      });
+      tb.innerHTML = html;
+      const pm = plant as Record<string, number>;
+      const tPV = pm["p" + lk + "_v"], tAV = pm["a" + lk + "_v"], tDV = tAV - tPV;
+      const tPQ = pm["p" + lk + "_q"], tAQ = pm["a" + lk + "_q"], tDQ = tAQ - tPQ;
+      const tAch = tPQ > 0 ? (tAQ / tPQ) * 100 : (tAQ > 0 ? 100 : 0);
+      tf.innerHTML = `<tr><td>${escHtml(scopeLabel)}</td><td>TOTAL</td><td><span class="sh-badge sh-${shF}">${escHtml(shTitle)}</span></td><td class="num">${fmtVal(tPV)}</td><td class="num">${fmtVal(tAV)}</td><td class="num" style="color:${tDV < 0 ? "var(--red)" : "var(--green)"};">${tDV >= 0 ? "+" : ""}${fmtVal(tDV)}</td><td class="num">${fmtQty(tPQ)}</td><td class="num">${fmtQty(tAQ)}</td><td class="num" style="color:${tDQ < 0 ? "var(--red)" : "var(--green)"};">${tDQ >= 0 ? "+" : ""}${fmtQty(tDQ)}</td><td class="num">${tAch.toFixed(1)}%</td></tr>`;
+    }
+  }
+
+  function exportShiftSummaryCSV() {
+    const { scopeLabel, blocks } = buildShiftReportData();
+    const rows = [["Date/Scope", "MiniFactory", "Shift A Plan Qty", "Shift A Act Qty", "Shift B Plan Qty", "Shift B Act Qty", "Shift C Plan Qty", "Shift C Act Qty", "Total Plan Qty", "Total Act Qty", "Total Plan Val", "Total Act Val"]];
+    blocks.forEach((b: any) => {
+      rows.push([scopeLabel, b.mf, b.pa_q.toFixed(0), b.aa_q.toFixed(0), b.pb_q.toFixed(0), b.ab_q.toFixed(0), b.pc_q.toFixed(0), b.ac_q.toFixed(0), b.pt_q.toFixed(0), b.at_q.toFixed(0), b.is_mach ? "" : b.pt_v.toFixed(2), b.is_mach ? "" : b.at_v.toFixed(2)]);
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Shift_Summary_${fmtDRDateDMY(STATE.selectedDate || "Report")}.csv`;
+    a.click();
+  }
+
+  function exportShiftDetailCSV() {
+    const { scopeLabel, blocks } = buildShiftReportData();
+    const rows = [["Date/Scope", "MiniFactory", "Product No.", "Product Name", "Shift A Plan", "Shift A Act", "Shift B Plan", "Shift B Act", "Shift C Plan", "Shift C Act", "Total Plan", "Total Act", "Total Val Plan", "Total Val Act"]];
+    blocks.forEach((b: any) => {
+      b.items.forEach((it: any) => {
+        rows.push([scopeLabel, b.mf, it.part, it.name, it.pa_q.toFixed(0), it.aa_q.toFixed(0), it.pb_q.toFixed(0), it.ab_q.toFixed(0), it.pc_q.toFixed(0), it.ac_q.toFixed(0), it.pt_q.toFixed(0), it.at_q.toFixed(0), b.is_mach ? "" : it.pt_v.toFixed(2), b.is_mach ? "" : it.at_v.toFixed(2)]);
+      });
+    });
+    const csv = rows.map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+    a.download = `Shift_Product_Detail_${fmtDRDateDMY(STATE.selectedDate || "Report")}.csv`;
+    a.click();
+  }
+
+  // ---- Shared Minimal OOXML Deck Builder (Reuses buildStoredZipBlob & xmlEsc) ----
+  function buildAndDownloadSimplePptx(filename: string, slides: Array<{ xml: string; imgs: Array<{ rId: string; name: string; dataUrl: string }> }>) {
+    const inToEmu = (v: number) => Math.round(v * 914400);
+    const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>${slides.map((_, i) => `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`).join("")}<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.slideLayout+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.slideMaster+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>`;
+    const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`;
+    const presXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>${slides.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${2 + i}"/>`).join("")}</p:sldIdLst><p:sldSz cx="${inToEmu(13.333)}" cy="${inToEmu(7.5)}"/><p:notesSz cx="${inToEmu(7.5)}" cy="${inToEmu(10)}"/></p:presentation>`;
+    const presRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>${slides.map((_, i) => `<Relationship Id="rId${2 + i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`).join("")}</Relationships>`;
+    const masterXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>`;
+    const masterRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>`;
+    const layoutXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>`;
+    const layoutRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>`;
+    const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="17365D"/></a:dk2><a:lt2><a:srgbClr val="F1F5F9"/></a:lt2><a:accent1><a:srgbClr val="2563EB"/></a:accent1><a:accent2><a:srgbClr val="0F766E"/></a:accent2><a:accent3><a:srgbClr val="EA580C"/></a:accent3><a:accent4><a:srgbClr val="7C3AED"/></a:accent4><a:accent5><a:srgbClr val="0284C7"/></a:accent5><a:accent6><a:srgbClr val="D97706"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Segoe UI"/></a:majorFont><a:minorFont><a:latin typeface="Segoe UI"/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>`;
+
+    const zipEntries: Array<{ name: string; data: string | Uint8Array }> = [
+      { name: "[Content_Types].xml", data: contentTypesXml },
+      { name: "_rels/.rels", data: rootRelsXml },
+      { name: "ppt/presentation.xml", data: presXml },
+      { name: "ppt/_rels/presentation.xml.rels", data: presRelsXml },
+      { name: "ppt/slideMasters/slideMaster1.xml", data: masterXml },
+      { name: "ppt/slideMasters/_rels/slideMaster1.xml.rels", data: masterRelsXml },
+      { name: "ppt/slideLayouts/slideLayout1.xml", data: layoutXml },
+      { name: "ppt/slideLayouts/_rels/slideLayout1.xml.rels", data: layoutRelsXml },
+      { name: "ppt/theme/theme1.xml", data: themeXml },
+    ];
+    slides.forEach((sl, idx) => {
+      const n = idx + 1;
+      const imgRels = sl.imgs.map((im) => `<Relationship Id="${im.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${im.name}"/>`).join("");
+      zipEntries.push({ name: `ppt/slides/slide${n}.xml`, data: sl.xml });
+      zipEntries.push({ name: `ppt/slides/_rels/slide${n}.xml.rels`, data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>${imgRels}</Relationships>` });
+      sl.imgs.forEach((im) => zipEntries.push({ name: `ppt/media/${im.name}`, data: dataUrlToUint8Array(im.dataUrl) }));
+    });
+    const blob = buildStoredZipBlob(zipEntries);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+  }
+
+  function makePptxHelpers() {
+    const inToEmu = (v: number) => Math.round(v * 914400);
+    const para = (text: string, szPt: number, bold: boolean, colorHex: string, align = "l") =>
+      !text
+        ? `<a:p><a:pPr algn="${align}"/><a:endParaRPr lang="en-US" sz="${Math.round(szPt * 100)}"/></a:p>`
+        : `<a:p><a:pPr algn="${align}"/><a:r><a:rPr lang="en-US" sz="${Math.round(szPt * 100)}" b="${bold ? "1" : "0"}"><a:solidFill><a:srgbClr val="${colorHex}"/></a:solidFill><a:latin typeface="Segoe UI"/></a:rPr><a:t>${xmlEsc(text)}</a:t></a:r></a:p>`;
+    const txBox = (id: number, name: string, x: number, y: number, w: number, h: number, parasXml: string, fillHex: string | null = null) =>
+      `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${xmlEsc(name)}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${inToEmu(x)}" y="${inToEmu(y)}"/><a:ext cx="${inToEmu(w)}" cy="${inToEmu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${fillHex ? `<a:solidFill><a:srgbClr val="${fillHex}"/></a:solidFill>` : `<a:noFill/>`}<a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720"/><a:lstStyle/>${parasXml}</p:txBody></p:sp>`;
+    const pic = (id: number, name: string, rId: string, x: number, y: number, w: number, h: number) =>
+      `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${xmlEsc(name)}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${inToEmu(x)}" y="${inToEmu(y)}"/><a:ext cx="${inToEmu(w)}" cy="${inToEmu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+    const wrapSlide = (bgHex: string, shapesXml: string) =>
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="${bgHex}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>${shapesXml}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>`;
+    return { para, txBox, pic, wrapSlide };
+  }
+
+  function renderCanvasTablePng(title: string, headers: string[], colX: number[], rows: string[][], W = 1600, H = 640, hdrColor = "#17365d"): string {
+    const c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const ctx = c.getContext("2d")!;
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = "#cbd5e1"; ctx.strokeRect(0, 0, W, H);
+    ctx.fillStyle = hdrColor; ctx.fillRect(0, 0, W, 48);
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 20px Segoe UI, Arial, sans-serif";
+    ctx.fillText(title, 20, 31);
+    ctx.fillStyle = "#e2e8f0"; ctx.fillRect(0, 48, W, 38);
+    ctx.fillStyle = "#0f172a"; ctx.font = "bold 14px Segoe UI, Arial, sans-serif";
+    headers.forEach((h, i) => ctx.fillText(h, colX[i], 72));
+    let y = 86;
+    const rowH = Math.min(46, Math.max(28, Math.floor((H - 100) / Math.max(1, rows.length))));
+    rows.slice(0, 14).forEach((r, rIdx) => {
+      ctx.fillStyle = rIdx % 2 === 0 ? "#ffffff" : "#f8fafc";
+      ctx.fillRect(0, y, W, rowH);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.beginPath(); ctx.moveTo(0, y + rowH); ctx.lineTo(W, y + rowH); ctx.stroke();
+      ctx.fillStyle = "#0f172a"; ctx.font = "13px Segoe UI, Arial, sans-serif";
+      r.forEach((cell, i) => ctx.fillText(String(cell || "").slice(0, 42), colX[i], y + rowH / 2 + 5));
+      y += rowH;
+    });
+    return c.toDataURL("image/png");
+  }
+
+  function downloadDailyReportPPTX() {
+    if (!canExportExec()) return;
+    const dr = buildDailyReportData();
+    const tp = buildTodayPlanData();
+    const { para, txBox, pic, wrapSlide } = makePptxHelpers();
+    const isVal = STATE.drUnit === "VAL";
+    const fmtM = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
+
+    const ydayRows = dr.blocks.map((b: any) => {
+      const dp = isVal ? b.day_p_v : b.day_p_q;
+      const da = isVal ? b.day_a_v : b.day_a_q;
+      const mp = isVal ? b.mtd_p_v : b.mtd_p_q;
+      const ma = isVal ? b.mtd_a_v : b.mtd_a_q;
+      const hideV = isVal && b.is_mach;
+      return [b.mf, hideV ? "--" : fmtM(dp), hideV ? "--" : fmtM(da), hideV ? "--" : fmtM(da - dp), hideV ? "--" : fmtM(mp), hideV ? "--" : fmtM(ma), String(b.open_4m)];
+    });
+    const tpRows = tp.blocks.map((b: any) => [b.mf, b.is_mach ? "--" : fmtVal(b.plan_v), fmtQty(b.plan_q), fmtQty(b.sa), fmtQty(b.sb), fmtQty(b.sc), String(b.esc_count)]);
+    const escRows = tp.escFiltered.map((e: any) => [e["Mini Factory"], e["Product Number"] || "ALL", e["Risk Category"], e.Priority, String(e["Issue / Bottleneck"] || "").slice(0, 40), e["Action Owner"] || "", e.Status]);
+
+    const ydayPng = renderCanvasTablePng(`Yesterday Recap (${dr.dmy})`, ["MiniFactory", "Day Plan", "Day Act", "Day Δ", "MTD Plan", "MTD Act", "Open 4M"], [20, 220, 420, 620, 820, 1040, 1280], ydayRows, 1600, 600, "#17365d");
+    const tpPng = renderCanvasTablePng(`Today's Production Plan (${tp.dmy})`, ["MiniFactory", "Plan Val", "Total Qty", "Shift A", "Shift B", "Shift C", "Escalations"], [20, 220, 430, 650, 860, 1070, 1290], tpRows, 1600, 560, "#334e68");
+    const escPng = renderCanvasTablePng(`Morning Meeting Escalations (${tp.dmy})`, ["MF", "Part", "Risk", "Priority", "Issue / Bottleneck", "Owner", "Status"], [20, 160, 320, 470, 610, 1140, 1360], escRows.length ? escRows : [["--", "No open escalations logged", "", "", "", "", ""]], 1600, 620, "#486581");
+
+    const slides = [
+      {
+        xml: wrapSlide("0F172A",
+          txBox(2, "Title", 0.9, 2.2, 11.5, 1.2, para("Morning Meeting Daily Report", 40, true, "FFFFFF", "l")) +
+          txBox(3, "Sub", 0.9, 3.5, 11.5, 0.8, para(`Recap: ${dr.dmy}  •  Today's Plan: ${tp.dmy}  •  Scale: ${scaleUnitLabel()}`, 18, false, "CBD5E1", "l")) +
+          txBox(4, "Tag", 0.9, 4.6, 5.2, 0.5, para("Generated by Executive Production MIS", 12, true, "38BDF8", "l"))
+        ),
+        imgs: [],
+      },
+      {
+        xml: wrapSlide("F1F5F9",
+          txBox(2, "HdrBg", 0, 0, 13.333, 0.64, para("", 10, false, "17365D"), "17365D") +
+          txBox(3, "HdrT", 0.24, 0.08, 9.6, 0.44, para(`Yesterday Production Recap (${dr.dmy})`, 16, true, "FFFFFF", "l")) +
+          pic(4, "YdayTbl", "rId2", 0.28, 0.92, 12.77, 5.5)
+        ),
+        imgs: [{ rId: "rId2", name: "dr_yday.png", dataUrl: ydayPng }],
+      },
+      {
+        xml: wrapSlide("F1F5F9",
+          txBox(2, "HdrBg", 0, 0, 13.333, 0.64, para("", 10, false, "334E68"), "334E68") +
+          txBox(3, "HdrT", 0.24, 0.08, 9.6, 0.44, para(`Today's Production Plan (${tp.dmy})`, 16, true, "FFFFFF", "l")) +
+          pic(4, "TpTbl", "rId2", 0.28, 0.92, 12.77, 5.5)
+        ),
+        imgs: [{ rId: "rId2", name: "dr_today_plan.png", dataUrl: tpPng }],
+      },
+      {
+        xml: wrapSlide("F1F5F9",
+          txBox(2, "HdrBg", 0, 0, 13.333, 0.64, para("", 10, false, "486581"), "486581") +
+          txBox(3, "HdrT", 0.24, 0.08, 9.6, 0.44, para(`Morning Meeting Escalations (${tp.dmy})`, 16, true, "FFFFFF", "l")) +
+          pic(4, "EscTbl", "rId2", 0.28, 0.92, 12.77, 5.6)
+        ),
+        imgs: [{ rId: "rId2", name: "dr_today_esc.png", dataUrl: escPng }],
+      },
+    ];
+    buildAndDownloadSimplePptx(`Morning_Meeting_Daily_Report_${dr.dmy}.pptx`, slides);
+  }
+
+  function downloadShiftReportPPTX() {
+    if (!canExportExec()) return;
+    const { scopeLabel, blocks, plant } = buildShiftReportData();
+    const { para, txBox, pic, wrapSlide } = makePptxHelpers();
+    const isVal = STATE.shUnit === "VAL";
+    const fmtM = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
+
+    const sumRows = [
+      ["Shift A (07:30–16:00)", fmtVal(plant.pa_v), fmtVal(plant.aa_v), fmtQty(plant.pa_q), fmtQty(plant.aa_q), fmtQty(plant.aa_q - plant.pa_q)],
+      ["Shift B (16:00–00:30)", fmtVal(plant.pb_v), fmtVal(plant.ab_v), fmtQty(plant.pb_q), fmtQty(plant.ab_q), fmtQty(plant.ab_q - plant.pb_q)],
+      ["Shift C (00:30–07:30)", fmtVal(plant.pc_v), fmtVal(plant.ac_v), fmtQty(plant.pc_q), fmtQty(plant.ac_q), fmtQty(plant.ac_q - plant.pc_q)],
+      ["24-HR TOTAL", fmtVal(plant.pt_v), fmtVal(plant.at_v), fmtQty(plant.pt_q), fmtQty(plant.at_q), fmtQty(plant.at_q - plant.pt_q)],
+    ];
+    const mfRows = blocks.map((b: any) => [
+      b.mf,
+      `${fmtM(isVal ? b.pa_v : b.pa_q)} / ${fmtM(isVal ? b.aa_v : b.aa_q)}`,
+      `${fmtM(isVal ? b.pb_v : b.pb_q)} / ${fmtM(isVal ? b.ab_v : b.ab_q)}`,
+      `${fmtM(isVal ? b.pc_v : b.pc_q)} / ${fmtM(isVal ? b.ac_v : b.ac_q)}`,
+      `${fmtM(isVal ? b.pt_v : b.pt_q)} / ${fmtM(isVal ? b.at_v : b.at_q)}`,
+    ]);
+
+    const sumPng = renderCanvasTablePng(`Plant Shift Contribution (${scopeLabel})`, ["Shift (IST)", "Plan Val", "Act Val", "Plan Qty", "Act Qty", "Delta Qty"], [20, 340, 560, 780, 1000, 1240], sumRows, 1600, 540, "#0f766e");
+    const mfPng = renderCanvasTablePng(`MiniFactory × Shift Plan / Actual (${scopeLabel})`, ["MiniFactory", "Shift A (P/A)", "Shift B (P/A)", "Shift C (P/A)", "24-Hr Total (P/A)"], [20, 260, 580, 900, 1220], mfRows, 1600, 580, "#17365d");
+
+    const slides = [
+      {
+        xml: wrapSlide("0F172A",
+          txBox(2, "Title", 0.9, 2.2, 11.5, 1.2, para("Shift Plan vs Actual Report", 40, true, "FFFFFF", "l")) +
+          txBox(3, "Sub", 0.9, 3.5, 11.5, 0.8, para(`Scope: ${scopeLabel}  •  Shift Day Starts 07:30 IST (SAP DE→IST)`, 18, false, "CBD5E1", "l"))
+        ),
+        imgs: [],
+      },
+      {
+        xml: wrapSlide("F1F5F9",
+          txBox(2, "HdrBg", 0, 0, 13.333, 0.64, para("", 10, false, "0F766E"), "0F766E") +
+          txBox(3, "HdrT", 0.24, 0.08, 9.6, 0.44, para(`Plant Shift Summary — ${scopeLabel}`, 16, true, "FFFFFF", "l")) +
+          pic(4, "ShSum", "rId2", 0.28, 0.95, 12.77, 5.4)
+        ),
+        imgs: [{ rId: "rId2", name: "sh_sum.png", dataUrl: sumPng }],
+      },
+      {
+        xml: wrapSlide("F1F5F9",
+          txBox(2, "HdrBg", 0, 0, 13.333, 0.64, para("", 10, false, "17365D"), "17365D") +
+          txBox(3, "HdrT", 0.24, 0.08, 9.6, 0.44, para(`MiniFactory × Shift Breakdown — ${scopeLabel}`, 16, true, "FFFFFF", "l")) +
+          pic(4, "ShMf", "rId2", 0.28, 0.95, 12.77, 5.4)
+        ),
+        imgs: [{ rId: "rId2", name: "sh_mf.png", dataUrl: mfPng }],
+      },
+    ];
+    buildAndDownloadSimplePptx(`Shift_Plan_vs_Actual_${fmtDRDateDMY(STATE.selectedDate || "Report")}.pptx`, slides);
+  }
+
   Object.assign(window, {
     toggleBootDirPassBox,
     onLoginUserSelectChange,
     submitFirstRunBootstrap,
     submitCredentialLogin,
     signOutCurrentUser,
+    setDailyReportSubView,
+    setDailyReportUnit,
+    toggleDailyReportActiveOnly,
+    toggleDailyReportNegOnly,
+    toggleDailyReportMF,
+    expandCollapseDailyReport,
+    toggleDailyReportPresentMode,
+    renderDailyReportTab,
+    exportDailyReportCSV,
+    exportDailyReportDetailCSV,
+    onTodayPlanDateChange,
+    toggleTodayPlanMF,
+    renderTodayPlanSection,
+    openNewTodayEscModal,
+    openEditTodayEscModal,
+    closeTodayEscModal,
+    saveTodayEscModal,
+    deleteTodayEscModal,
+    exportTodayPlanCSV,
+    exportTodayEscCSV,
+    downloadDailyReportPPTX,
+    setShiftReportMode,
+    setShiftReportUnit,
+    setShiftFilter,
+    toggleShiftReportActiveOnly,
+    toggleShiftReportNegOnly,
+    toggleShiftReportMF,
+    expandCollapseShiftReport,
+    toggleShiftReportPresentMode,
+    renderShiftReportTab,
+    exportShiftSummaryCSV,
+    exportShiftDetailCSV,
+    downloadShiftReportPPTX,
     downloadInputFileAuth,
     openTLRow4MModal,
     openTLCommon4MModal,
@@ -10208,6 +11827,7 @@ export async function bootDashboardEngine() {
       if (j.payload) {
         DATA = j.payload;
         DEV_LIST = DATA.deviations || [];
+        TODAY_ESC_LIST = DATA.today_escalations || [];
         renderAll();
       }
       const rrNote = j.crm_rollover?.decision_note ? ` • CRM Auto-Rollover: ${escHtml(j.crm_rollover.decision_note)}` : "";
@@ -10277,6 +11897,7 @@ export async function bootDashboardEngine() {
       if (j.payload) {
         DATA = j.payload;
         DEV_LIST = DATA.deviations || [];
+        TODAY_ESC_LIST = DATA.today_escalations || [];
         renderAll();
       }
       const rrNote = j.crm_rollover?.decision_note ? ` • CRM Auto-Rollover: ${escHtml(j.crm_rollover.decision_note)}` : "";
@@ -10301,7 +11922,10 @@ export async function bootDashboardEngine() {
     if (e.key === "Escape") {
       closeTablePopout();
       close4MModal();
+      closeTodayEscModal();
       closeInputFolderModal();
+      exitDailyReportPresentMode();
+      exitShiftReportPresentMode();
     }
   });
 
@@ -10310,6 +11934,9 @@ export async function bootDashboardEngine() {
       drawProductionComboChart();
       renderDailyExecutiveUpdate();
       renderManpowerTab();
+      if (STATE.activeTab === "shift-report" && getViewAccess(CURRENT_USER, "shift-report") !== "N") {
+        renderShiftReportTab();
+      }
     }
   });
 
