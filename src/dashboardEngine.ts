@@ -274,6 +274,7 @@ export async function bootDashboardEngine() {
     drUnit: "VAL",
     drActiveOnly: true,
     drNegOnly: false,
+    dr4MDateOnly: true,
     drExpanded: [] as string[],
     drSubView: "YESTERDAY",
     todayPlanDate: "",
@@ -4972,15 +4973,31 @@ export async function bootDashboardEngine() {
     return st !== "closed";
   }
 
+  function norm4MDateISO(rawVal: any): string {
+    const s = String(rawVal || "").trim();
+    if (!s || s === "--" || s.toLowerCase() === "nan" || s.toLowerCase() === "none") return "";
+    const mIso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (mIso) {
+      return `${mIso[1]}-${mIso[2].padStart(2, "0")}-${mIso[3].padStart(2, "0")}`;
+    }
+    const mDmy = s.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2,4})/);
+    if (mDmy) {
+      const yr = mDmy[3].length === 2 ? `20${mDmy[3]}` : mDmy[3];
+      return `${yr}-${mDmy[2].padStart(2, "0")}-${mDmy[1].padStart(2, "0")}`;
+    }
+    return "";
+  }
+
   function is4MForSelectedDate(d: any, selDate: string): boolean {
-    if (!selDate) return true;
-    const repD = String(d?.["Report_Date"] || d?.["Entry_Date"] || "").trim();
-    if (repD) return repD === selDate;
-    const tgtD = String(d?.["Target Date"] || "").trim();
-    if (tgtD) return tgtD === selDate;
-    const updAt = String(d?.["Updated At"] || "").trim();
-    if (updAt) return updAt.startsWith(selDate);
-    return true;
+    const selIso = norm4MDateISO(selDate);
+    if (!selIso) return true;
+    const repIso = norm4MDateISO(d?.["Report_Date"] || d?.["Entry_Date"]);
+    if (repIso) return repIso === selIso;
+    const updIso = norm4MDateISO(d?.["Updated At"]);
+    if (updIso) return updIso === selIso;
+    const tgtIso = norm4MDateISO(d?.["Target Date"]);
+    if (tgtIso) return tgtIso === selIso;
+    return false;
   }
 
   function openProductOpen4MHistoryPopout(partKey: string, mfName: string, partNo: string, partName: string) {
@@ -5716,7 +5733,7 @@ export async function bootDashboardEngine() {
   }
 
   function set4MModalFieldsDisabled(disabled: boolean) {
-    ["m-scope", "m-part-sel", "m-name", "m-4m", "m-rec", "m-issues", "m-action", "m-resp", "m-target", "m-esc", "m-status", "m-mfm-remark"].forEach(id => {
+    ["m-report-date", "m-scope", "m-part-sel", "m-name", "m-4m", "m-rec", "m-issues", "m-action", "m-resp", "m-target", "m-esc", "m-status", "m-mfm-remark"].forEach(id => {
       const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
       if (el) el.disabled = disabled;
     });
@@ -5803,6 +5820,7 @@ export async function bootDashboardEngine() {
     const titleEl = document.getElementById("modal-4m-title");
     if (titleEl) titleEl.textContent = `Add New 4M Deviation & Escalation — ${effectiveMf}${shiftOpt && shiftOpt !== "ALL" ? ` (Shift ${shiftOpt})` : ""}`;
     setVal("m-entry-id", "");
+    setVal("m-report-date", norm4MDateISO(dateOpt || STATE.selectedDate || DATA?.meta?.default_ref_date || ""));
     setVal("m-mf", effectiveMf);
     const initPart = (part && part !== "ALL") ? part : "ALL";
     populate4MPartDropdown(effectiveMf, initPart);
@@ -5854,6 +5872,13 @@ export async function bootDashboardEngine() {
     const titleEl = document.getElementById("modal-4m-title");
     if (titleEl) titleEl.textContent = `Edit 4M Action & Escalation — ${mf}${existing.Shift && existing.Shift !== "ALL" ? ` (Shift ${existing.Shift})` : ""}`;
     setVal("m-entry-id", existing.Entry_ID);
+    setVal(
+      "m-report-date",
+      norm4MDateISO(existing["Report_Date"]) ||
+        norm4MDateISO(existing["Entry_Date"]) ||
+        norm4MDateISO(existing["Updated At"]) ||
+        norm4MDateISO(STATE.selectedDate || "")
+    );
     setVal("m-mf", mf);
     populate4MPartDropdown(mf, initPart);
     setVal("m-scope", initPart === "ALL" ? "ALL" : "PART");
@@ -5907,9 +5932,9 @@ export async function bootDashboardEngine() {
       "Target Date": getVal("m-target"),
       Escalation: getVal("m-esc"),
       Status: getVal("m-status"),
-      Report_Date: STATE.selectedDate || getVal("m-entry-date") || STATE.tlDate || "",
+      Report_Date: norm4MDateISO(getVal("m-report-date")) || STATE.selectedDate || getVal("m-entry-date") || STATE.tlDate || "",
       Shift: getVal("m-shift") || "ALL",
-      Entry_Date: getVal("m-entry-date") || STATE.tlDate || STATE.selectedDate || "",
+      Entry_Date: getVal("m-entry-date") || norm4MDateISO(getVal("m-report-date")) || STATE.tlDate || STATE.selectedDate || "",
       MF_Manager_Remark: getVal("m-mfm-remark"),
       mf_manager_submit: Boolean(mfManagerSubmit),
     };
@@ -9389,20 +9414,56 @@ export async function bootDashboardEngine() {
     return "";
   }
 
-  function getV40Product4MDevs(mfName: string, partNo: string, prodKey: string, refDate: string, statusMode = "OPEN") {
-    const normMf = drNormMFName(mfName);
+  function setDailyReport4MDateScope(val: string) {
+    STATE.dr4MDateOnly = val !== "ALL_DATES";
+    const sel = document.getElementById("sel-dr-4m-date-scope") as HTMLSelectElement | null;
+    if (sel) sel.value = STATE.dr4MDateOnly ? "DAY_ONLY" : "ALL_DATES";
+    renderDailyReportTab();
+  }
+
+  function matchesV40StatusMode(d: any, statusMode: string): boolean {
+    const st = String(d?.["Status"] || "Open").trim().toLowerCase();
+    if (statusMode === "OPEN" && (st === "closed" || st === "resolved")) return false;
+    if (statusMode === "CLOSED" && st !== "closed" && st !== "resolved") return false;
+    return true;
+  }
+
+  function getV40MFLevel4MDevs(mfNormName: string, refDateIso: string, statusMode = "OPEN", strictDateOnly = true) {
     return (DEV_LIST || []).filter((d: any) => {
-      const dm = drNormMFName(d["Mini Factory"]);
-      const dPart = String(d["Product Number"] || "").trim();
-      const dKey = String(d["Key"] || "").trim();
-      const matchPart = (partNo && dPart === partNo) || (prodKey && dKey === prodKey) || (dPart === "ALL" && dm === normMf);
-      if (!matchPart) return false;
-      const st = String(d["Status"] || "Open").trim().toLowerCase();
-      if (statusMode === "OPEN" && (st === "closed" || st === "resolved")) return false;
-      if (statusMode === "CLOSED" && st !== "closed" && st !== "resolved") return false;
-      const rDate = String(d["Report_Date"] || d["Entry_Date"] || "").slice(0, 10);
-      if (rDate && refDate && rDate > refDate) return false;
+      if (drNormMFName(d["Mini Factory"]) !== mfNormName) return false;
+      const pNo = String(d["Product Number"] || "").trim();
+      if (!(!pNo || pNo === "ALL" || String(d["Level"] || "").toUpperCase() === "MF")) return false;
+      if (!matchesV40StatusMode(d, statusMode)) return false;
+      if (strictDateOnly && refDateIso) {
+        return is4MForSelectedDate(d, refDateIso);
+      }
       return true;
+    });
+  }
+
+  function getV40Product4MDevs(mfName: string, partNo: string, prodKey: string, refDate: string, statusMode = "OPEN", strictDateOnly = true) {
+    const normMf = drNormMFName(mfName);
+    const pClean = String(partNo || "").trim();
+    const allMatch = (DEV_LIST || []).filter((d: any) => {
+      if (!matchesV40StatusMode(d, statusMode)) return false;
+      const matchesPart =
+        (prodKey && d["Key"] === prodKey) ||
+        (drNormMFName(d["Mini Factory"]) === normMf &&
+          String(d["Product Number"] || "").trim() === pClean &&
+          pClean !== "" &&
+          pClean !== "ALL");
+      if (!matchesPart) return false;
+      if (strictDateOnly && refDate) {
+        return is4MForSelectedDate(d, refDate);
+      }
+      return true;
+    });
+    if (!allMatch.length) return [];
+    return [...allMatch].sort((a: any, b: any) => {
+      const am = is4MForSelectedDate(a, refDate) ? 1 : 0;
+      const bm = is4MForSelectedDate(b, refDate) ? 1 : 0;
+      if (bm !== am) return bm - am;
+      return String(b["Updated At"] || "").localeCompare(String(a["Updated At"] || ""));
     });
   }
 
@@ -9497,12 +9558,15 @@ export async function bootDashboardEngine() {
       if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
       mfBuckets[m] = {
         key: `DR::${selDate}::${m}`,
+        date: selDate,
         mf: m,
         raw_mf: m,
         is_mach: m === "Machining",
         dmy,
         day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
         day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
+        mf_devs: getV40MFLevel4MDevs(m, selDate, statusMode, STATE.dr4MDateOnly),
+        prod_dev_count: 0,
         open_4m: 0,
         items: [] as any[],
       };
@@ -9514,18 +9578,21 @@ export async function bootDashboardEngine() {
         if (STATE.mf !== "ALL" && drNormMFName(STATE.mf) !== m) return;
         mfBuckets[m] = {
           key: `DR::${selDate}::${m}`,
+          date: selDate,
           mf: m,
           raw_mf: p.mf || m,
           is_mach: isMachiningMF(m),
           dmy,
           day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
           day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
+          mf_devs: getV40MFLevel4MDevs(m, selDate, statusMode, STATE.dr4MDateOnly),
+          prod_dev_count: 0,
           open_4m: 0,
           items: [] as any[],
         };
       }
       const b = mfBuckets[m];
-      const devs = getV40Product4MDevs(m, p.part, p.key, selDate, statusMode);
+      const devs = getV40Product4MDevs(m, p.part, p.key, selDate, statusMode, STATE.dr4MDateOnly);
       const devTxt = devs.map((d: any) => `${d["4M Category"] || ""} ${d["Issues"] || ""} ${d["Action Taken"] || ""}`).join(" ");
       if (q) {
         const hay = `${m} ${p.part} ${p.name} ${p.line || ""} ${devTxt}`.toLowerCase();
@@ -9544,6 +9611,7 @@ export async function bootDashboardEngine() {
       const hasAct = dpq > 0 || daq !== 0 || mpq > 0 || maq !== 0;
       const dayDelta = isVal && !b.is_mach ? (daq - dpq) * pr : (daq - dpq);
       if ((!STATE.drActiveOnly || hasAct) && (!STATE.drNegOnly || dayDelta < -0.001)) {
+        b.prod_dev_count += devs.length;
         b.items.push({
           key: p.key,
           part: p.part,
@@ -9557,30 +9625,25 @@ export async function bootDashboardEngine() {
     });
 
     const blocks = Object.values(mfBuckets).map((b: any) => {
-      const mfDevs = (DEV_LIST || []).filter((d: any) => {
-        if (drNormMFName(d["Mini Factory"]) !== b.mf) return false;
-        const st = String(d["Status"] || "Open").trim().toLowerCase();
-        if (statusMode === "OPEN" && (st === "closed" || st === "resolved")) return false;
-        if (statusMode === "CLOSED" && st !== "closed" && st !== "resolved") return false;
-        return true;
-      });
-      b.open_4m = mfDevs.length;
+      b.open_4m = (b.mf_devs?.length || 0) + (b.prod_dev_count || 0);
       return b;
     });
 
     const tot = {
       day_p_q: 0, day_a_q: 0, mtd_p_q: 0, mtd_a_q: 0,
       day_p_v: 0, day_a_v: 0, mtd_p_v: 0, mtd_a_v: 0,
-      open_4m: 0,
+      mf_4m: 0, prod_4m: 0, open_4m: 0,
     };
     blocks.forEach((b: any) => {
       tot.day_p_q += b.day_p_q; tot.day_a_q += b.day_a_q;
       tot.mtd_p_q += b.mtd_p_q; tot.mtd_a_q += b.mtd_a_q;
       tot.day_p_v += b.day_p_v; tot.day_a_v += b.day_a_v;
       tot.mtd_p_v += b.mtd_p_v; tot.mtd_a_v += b.mtd_a_v;
+      tot.mf_4m += (b.mf_devs?.length || 0);
+      tot.prod_4m += (b.prod_dev_count || 0);
       tot.open_4m += b.open_4m;
     });
-    return { dmy, selDate, blocks, tot };
+    return { dmy, selDate, statusMode, blocks, tot };
   }
 
   function renderDailyReportTab() {
@@ -9596,7 +9659,7 @@ export async function bootDashboardEngine() {
       return;
     }
 
-    const { dmy, blocks, tot } = buildDailyReportData();
+    const { dmy, statusMode, blocks, tot } = buildDailyReportData();
     const isVal = STATE.drUnit === "VAL";
     const fmtM = (v: number) => (isVal ? fmtVal(v) : fmtQty(v));
 
@@ -9610,6 +9673,8 @@ export async function bootDashboardEngine() {
       const ma = isVal ? tot.mtd_a_v : tot.mtd_a_q;
       const md = ma - mp;
       const mAch = mp > 0 ? (ma / mp) * 100 : (ma > 0 ? 100 : 0);
+      const fLbl = statusMode === "CLOSED" ? "Closed" : (statusMode === "ALL" ? "All" : "Open");
+      const scopePillLbl = STATE.dr4MDateOnly ? `${fLbl} • Day Only` : `${fLbl} • All Dates`;
       kpiRow.innerHTML = `
         <div class="dr-kpi-card" style="border-left-color:#1d4ed8;">
           <div class="dr-kpi-lbl">Day Actual (${escHtml(dmy)})</div>
@@ -9632,9 +9697,9 @@ export async function bootDashboardEngine() {
           <div class="dr-kpi-sub">Cumulative through ${escHtml(dmy)}</div>
         </div>
         <div class="dr-kpi-card" style="border-left-color:#d97706;">
-          <div class="dr-kpi-lbl">4M Deviations</div>
-          <div class="dr-kpi-val">${tot.open_4m}</div>
-          <div class="dr-kpi-sub">Filtered 4M items</div>
+          <div class="dr-kpi-lbl">4M Deviations <span id="dr-kpi-4m-filter-pill" class="pill amber" style="margin-left:4px;">${escHtml(scopePillLbl)}</span></div>
+          <div class="dr-kpi-val" id="dr-kpi-4m-main">${tot.open_4m} Issue${tot.open_4m === 1 ? "" : "s"}</div>
+          <div class="dr-kpi-sub" id="dr-kpi-4m-split">MF: ${tot.mf_4m} • Product: ${tot.prod_4m}</div>
         </div>
       `;
     }
@@ -9679,6 +9744,35 @@ export async function bootDashboardEngine() {
       `;
 
       if (isOpen) {
+        const mfKey = escHtml(`MF::${b.raw_mf || b.mf}::ALL`).replace(/'/g, "\\'");
+        const mfEscJs = escHtml(b.raw_mf || b.mf).replace(/'/g, "\\'");
+        const bDateEsc = escHtml(b.date || "").replace(/'/g, "\\'");
+        let mf4mRowsHtml = "";
+        if (!b.mf_devs || b.mf_devs.length === 0) {
+          const emptyMsg = STATE.dr4MDateOnly
+            ? `No MiniFactory-level 4M deviations logged for ${escHtml(b.dmy)}.`
+            : "No MiniFactory-level (Common) 4M deviations under current status filter.";
+          mf4mRowsHtml = `<tr><td colspan="8" class="center" style="padding:8px;color:var(--text-muted);">${emptyMsg}</td></tr>`;
+        } else {
+          mf4mRowsHtml = b.mf_devs.map((dev: any) => {
+            const dSt = String(dev["Status"] || "Open");
+            const stCls = isOpen4MStatus(dev) ? "amber" : "green";
+            const dEntryEsc = escHtml(dev.Entry_ID || "").replace(/'/g, "\\'");
+            return `
+              <tr>
+                <td class="center"><span class="m4-badge m4-${escHtml(dev["4M Category"] || "Machine")}">${escHtml(dev["4M Category"] || "--")}</span></td>
+                <td class="wrap-cell">${escHtml(dev["Issues"] || "--")}</td>
+                <td class="wrap-cell">${escHtml(dev["Action Taken"] || "--")}</td>
+                <td>${escHtml(dev["Responsible"] || "--")}</td>
+                <td style="white-space:nowrap;">${escHtml(dev["Target Date"] || "--")}</td>
+                <td class="center">${escHtml(dev["Escalation"] || "None")}</td>
+                <td class="center"><span class="pill ${stCls}">${escHtml(dSt)}</span></td>
+                <td class="center">${canAdd4M ? `<button type="button" class="btn-edit" onclick="event.stopPropagation();openEdit4MModal('${dEntryEsc}')">Edit</button>` : "--"}</td>
+              </tr>
+            `;
+          }).join("");
+        }
+
         const inner = b.items.length
           ? b.items.map((it: any) => {
               const idp = isVal ? it.dpv : it.dpq;
@@ -9695,6 +9789,11 @@ export async function bootDashboardEngine() {
               const mfEsc = escHtml(b.raw_mf || b.mf).replace(/'/g, "\\'");
               const pNoEsc = escHtml(it.part).replace(/'/g, "\\'");
               const pNmEsc = escHtml(it.name).replace(/'/g, "\\'");
+              const btn4mHtml = canAdd4M
+                ? (firstDev
+                    ? `<button type="button" class="btn-edit" onclick="event.stopPropagation();openEdit4MModal('${escHtml(firstDev.Entry_ID || "").replace(/'/g, "\\'")}')">Edit</button> <button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}','','${bDateEsc}')">+4M</button>`
+                    : `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}','','${bDateEsc}')">+4M</button>`)
+                : "--";
               return `
                 <tr>
                   <td style="font-weight:800;color:var(--blue);white-space:nowrap;">${escHtml(it.part)}</td>
@@ -9706,7 +9805,7 @@ export async function bootDashboardEngine() {
                   <td class="num" style="font-weight:700;">${hideV ? "--" : fmtM(ima)}</td>
                   <td class="num" style="color:${imd < 0 ? "var(--red)" : "var(--green)"};font-weight:800;">${hideV ? "--" : ((imd >= 0 ? "+" : "") + fmtM(imd))}</td>
                   <td class="wrap-cell" style="min-width:180px;">${devHtml}</td>
-                  <td class="center">${canAdd4M ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${pkEsc}','PART','${mfEsc}','${pNoEsc}','${pNmEsc}')">+4M</button>` : "--"}</td>
+                  <td class="center" style="white-space:nowrap;">${btn4mHtml}</td>
                 </tr>
               `;
             }).join("")
@@ -9716,6 +9815,22 @@ export async function bootDashboardEngine() {
           <tr class="dr-drill-wrap">
             <td colspan="11">
               <div class="dr-drill-inner">
+                <div class="dr-mf-4m-box">
+                  <div class="dr-drill-sec-hdr">
+                    <span>📌 ${escHtml(b.mf)} — MiniFactory Overall 4M Deviations (${STATE.dr4MDateOnly ? escHtml(b.dmy) + " • " : ""}${b.mf_devs.length})</span>
+                    ${canAdd4M ? `<button type="button" class="btn-log" onclick="event.stopPropagation();openNew4MModal('${mfKey}','MF','${mfEscJs}','ALL','Mini Factory Summary','','${bDateEsc}')">+ Add MF 4M</button>` : ""}
+                  </div>
+                  <div class="dr-tbl-wrap">
+                    <table class="data-grid">
+                      <thead>
+                        <tr>
+                          <th class="center">4M</th><th>Issues</th><th>Action Taken</th><th>Responsible</th><th>Target Date</th><th class="center">Escalation</th><th class="center">Status</th><th class="center">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>${mf4mRowsHtml}</tbody>
+                    </table>
+                  </div>
+                </div>
                 <div class="dr-drill-sec-hdr">
                   <span>${escHtml(b.mf)} — Product-Level Recap (${escHtml(b.dmy)})</span>
                   <span class="pill blue">${b.items.length} Products</span>
@@ -10334,7 +10449,7 @@ export async function bootDashboardEngine() {
             aa_q: ev.aa, ab_q: ev.ab, ac_q: ev.ac, at_q: ev.at,
             pa_v: ev.pa * pr, pb_v: ev.pb * pr, pc_v: ev.pc * pr, pt_v: ev.pt * pr,
             aa_v: ev.aa * pr, ab_v: ev.ab * pr, ac_v: ev.ac * pr, at_v: ev.at * pr,
-            devs: getV40Product4MDevs(m, p.part, p.key, selDate, "OPEN"),
+            devs: getV40Product4MDevs(m, p.part, p.key, STATE.shMode === "DAY" ? selDate : "", "OPEN", STATE.shMode === "DAY"),
           });
         }
       }
@@ -10911,6 +11026,7 @@ export async function bootDashboardEngine() {
     setDailyReportUnit,
     toggleDailyReportActiveOnly,
     toggleDailyReportNegOnly,
+    setDailyReport4MDateScope,
     toggleDailyReportMF,
     expandCollapseDailyReport,
     toggleDailyReportPresentMode,

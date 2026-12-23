@@ -500,6 +500,27 @@ export const DEVIATION_COLS = [
   'Report_Date',
 ];
 
+function normDevIsoDate(rawVal: any): string {
+  if (rawVal === null || rawVal === undefined) return '';
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 20000 && rawVal < 80000) {
+    const dt = new Date(Date.UTC(1899, 11, 30) + Math.round(rawVal) * 86400000);
+    if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+  }
+  const s = String(rawVal).trim();
+  if (!s || ['nan', 'none', 'nat', '-', '--'].includes(s.toLowerCase())) return '';
+  const mIso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (mIso) {
+    return `${mIso[1]}-${mIso[2].padStart(2, '0')}-${mIso[3].padStart(2, '0')}`;
+  }
+  const mDmy = s.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2,4})/);
+  if (mDmy) {
+    const yr = mDmy[3].length === 2 ? `20${mDmy[3]}` : mDmy[3];
+    return `${yr}-${mDmy[2].padStart(2, '0')}-${mDmy[1].padStart(2, '0')}`;
+  }
+  const mIsoAny = s.match(/(\d{4}-\d{2}-\d{2})/);
+  return mIsoAny ? mIsoAny[1] : s;
+}
+
 export function syncDeviationsFromExcelToDb(periodYm = DEFAULT_PERIOD_YM) {
   const safeYm = normalizePeriodYm(periodYm);
   const pdb = getPeriodDb(safeYm);
@@ -534,12 +555,12 @@ export function syncDeviationsFromExcelToDb(periodYm = DEFAULT_PERIOD_YM) {
             String(r['Issues'] || '').trim(),
             String(r['Action Taken'] || '').trim(),
             String(r['Responsible'] || '').trim(),
-            String(r['Target Date'] || '').trim(),
+            normDevIsoDate(r['Target Date']),
             String(r['Recoverable'] || 'Yes').trim(),
             String(r['Escalation'] || 'None').trim(),
             String(r['Status'] || 'Open').trim(),
             String(r['Updated At'] || new Date().toISOString().slice(0, 16).replace('T', ' ')).trim(),
-            String(r['Report_Date'] || '').trim()
+            normDevIsoDate(r['Report_Date'])
           );
         });
       }
@@ -577,14 +598,14 @@ export function getDeviationsFromDb(periodYm = DEFAULT_PERIOD_YM): Record<string
     'Issues': r.Issues,
     'Action Taken': r.Action_Taken,
     'Responsible': r.Responsible,
-    'Target Date': r.Target_Date,
+    'Target Date': normDevIsoDate(r.Target_Date),
     'Recoverable': r.Recoverable,
     'Escalation': r.Escalation,
     'Status': r.Status,
     'Updated At': r.Updated_At,
-    'Report_Date': r.Report_Date || r.Entry_Date || '',
+    'Report_Date': normDevIsoDate(r.Report_Date || r.Entry_Date || ''),
     'Shift': r.Shift || 'ALL',
-    'Entry_Date': r.Entry_Date || '',
+    'Entry_Date': normDevIsoDate(r.Entry_Date || '') || (r.Entry_Date || ''),
     'Workflow_Status': r.Workflow_Status || 'PENDING_MF_MANAGER',
     'Created_By': r.Created_By || '',
     'Created_By_Role': r.Created_By_Role || '',
@@ -640,8 +661,8 @@ export function saveDeviationToDb(
 
   const shiftVal = String(entry['Shift'] || existing?.Shift || 'ALL').trim().toUpperCase();
   const normalizedShift = ['A', 'B', 'C'].includes(shiftVal) ? shiftVal : 'ALL';
-  const entryDateVal = String(entry['Entry_Date'] || existing?.Entry_Date || '').trim();
-  const reportDateVal = String(entry['Report_Date'] || existing?.Report_Date || entryDateVal || '').trim();
+  const entryDateVal = normDevIsoDate(entry['Entry_Date'] || existing?.Entry_Date || '');
+  const reportDateVal = normDevIsoDate(entry['Report_Date'] || existing?.Report_Date || entryDateVal || '');
   const effectiveEntryDate = entryDateVal || reportDateVal;
 
   const miniFactoryVal = String(entry['Mini Factory'] || existing?.Mini_Factory || '').trim();
@@ -708,12 +729,12 @@ export function saveDeviationToDb(
           'Issues': dup.Issues || '',
           'Action Taken': dup.Action_Taken || '',
           'Responsible': dup.Responsible || '',
-          'Target Date': dup.Target_Date || '',
+          'Target Date': normDevIsoDate(dup.Target_Date),
           'Recoverable': dup.Recoverable || 'Yes',
           'Escalation': dup.Escalation || 'None',
           'Status': dup.Status || 'Open',
           'Updated At': dup.Updated_At || '',
-          'Report_Date': dup.Report_Date || dup.Entry_Date || '',
+          'Report_Date': normDevIsoDate(dup.Report_Date || dup.Entry_Date || ''),
           'Shift': dup.Shift || 'ALL',
           'Entry_Date': dup.Entry_Date || '',
           'Workflow_Status': dup.Workflow_Status || wfStatus,
@@ -746,7 +767,7 @@ export function saveDeviationToDb(
     'Issues': String(entry['Issues'] || '').trim(),
     'Action Taken': String(entry['Action Taken'] || '').trim(),
     'Responsible': String(entry['Responsible'] || '').trim(),
-    'Target Date': String(entry['Target Date'] || '').trim(),
+    'Target Date': normDevIsoDate(entry['Target Date']),
     'Recoverable': String(entry['Recoverable'] || 'Yes').trim(),
     'Escalation': String(entry['Escalation'] || 'None').trim(),
     'Status': String(entry['Status'] || 'Open').trim(),

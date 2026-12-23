@@ -3038,6 +3038,14 @@ body.tl-only-mode .top-filters-bar {
   color: var(--text-main);
   margin-bottom: 6px;
 }
+.dr-mf-4m-box {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--orange);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+}
 .dr-subnav {
   display: inline-flex;
   align-items: center;

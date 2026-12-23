@@ -1267,6 +1267,10 @@ const DASHBOARD_MARKUP = `
                   <option value="ALL">All 4M Statuses</option>
                   <option value="CLOSED">Closed 4M Only</option>
                 </select>
+                <select id="sel-dr-4m-date-scope" class="ctrl-sel ro-keep-enabled" onchange="setDailyReport4MDateScope(this.value)" title="Filter 4M deviations to Report Day only or show all dates">
+                  <option value="DAY_ONLY" selected>Report Day Only</option>
+                  <option value="ALL_DATES">All Dates</option>
+                </select>
                 <input type="search" id="inp-dr-search" class="ctrl-inp ro-keep-enabled" placeholder="Search MF, part, name, 4M..." oninput="renderDailyReportTab()" style="width:200px;" />
               </div>
               <div class="dr-toolbar-right">
@@ -2111,10 +2115,14 @@ const DASHBOARD_MARKUP = `
         <input type="hidden" id="m-shift" />
         <input type="hidden" id="m-entry-date" />
         <div>
+          <label class="f-lbl">Report Date (Deviation Day)</label>
+          <input type="date" id="m-report-date" class="f-inp" />
+        </div>
+        <div>
           <label class="f-lbl">Mini Factory</label>
           <input type="text" id="m-mf" class="f-inp" readonly />
         </div>
-        <div>
+        <div class="full">
           <label class="f-lbl">Scope (All Products vs Specific Product)</label>
           <select id="m-scope" class="f-inp" onchange="on4MScopeChange()">
             <option value="ALL">All Products (Common Issue — e.g., Power Failure)</option>
